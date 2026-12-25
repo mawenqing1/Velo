@@ -435,17 +435,29 @@ public final class SearchCoordinator {
     private func homeItems(snapshot snap: SearchSnapshot) -> [SearchItem] {
         var items: [SearchItem] = []
 
-        // 优先置顶与带脚本的 Skills
-        let pinned = snap.skills.filter { snap.pinnedSkillPaths.contains($0.path) }
-        let scripted = snap.skills.filter { $0.hasScripts && !snap.pinnedSkillPaths.contains($0.path) }
-        let featuredSkills = (pinned + scripted).prefix(5)
+        // 首页只推荐置顶与真正使用过的 Skills，不按是否带脚本排序
+        let pinnedSkills = snap.skills
+            .filter { snap.pinnedSkillPaths.contains($0.path) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let usedSkills = snap.skills
+            .filter { !snap.pinnedSkillPaths.contains($0.path) }
+            .compactMap { skill -> (skill: SkillInfo, count: Int)? in
+                let count = snap.usageCounts["skill:\(skill.name)", default: 0]
+                return count > 0 ? (skill, count) : nil
+            }
+            .sorted { a, b in
+                if a.count != b.count { return a.count > b.count }
+                return a.skill.name.localizedCaseInsensitiveCompare(b.skill.name) == .orderedAscending
+            }
+            .map { $0.skill }
+        let featuredSkills = Array((pinnedSkills + usedSkills).prefix(5))
         for skill in featuredSkills {
             let isPinned = snap.pinnedSkillPaths.contains(skill.path)
             items.append(makeSkillItem(
                 skill: skill,
                 initialArg: "",
                 score: isPinned ? 150 : 120,
-                badge: isPinned ? "已置顶" : (skill.hasScripts ? "\(skill.scripts.count) 脚本" : skill.sourceLabel)
+                badge: isPinned ? "已置顶" : "常用"
             ))
         }
 
@@ -550,15 +562,15 @@ public final class SearchCoordinator {
             let isPinned = snap.pinnedSkillPaths.contains(skill.path)
             let usage = snap.usageBoost(for: "skill:\(skill.name)")
             if q.isEmpty {
-                let s = (isPinned ? 60.0 : 0.0) + (skill.hasScripts ? 20.0 : 0.0) + usage + boost
+                let s = (isPinned ? 60.0 : 0.0) + usage + boost
                 items.append(makeSkillItem(
                     skill: skill,
                     initialArg: initialArg,
                     score: s,
-                    badge: isPinned ? "置顶" : (skill.hasScripts ? "可执行" : skill.sourceLabel)
+                    badge: isPinned ? "置顶" : (usage > 0 ? "常用" : (skill.hasScripts ? "可执行" : skill.sourceLabel))
                 ))
             } else if let score = FuzzyMatcher.score(query: q, target: skill.name, aliases: [skill.description, skill.sourceLabel] + skill.scripts.map { $0.name }) {
-                let final = score + boost + usage + (isPinned ? 22 : 0) + (skill.hasScripts ? 8 : 0)
+                let final = score + boost + usage + (isPinned ? 22 : 0)
                 items.append(makeSkillItem(
                     skill: skill,
                     initialArg: initialArg,
@@ -567,7 +579,11 @@ public final class SearchCoordinator {
                 ))
             }
         }
-        return items.sorted { $0.score > $1.score }
+        // 同分按名称排序，避免默认顺序受是否带脚本影响
+        return items.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
     }
 
     private func makeSkillItem(skill: SkillInfo, initialArg: String, score: Double, badge: String) -> SearchItem {

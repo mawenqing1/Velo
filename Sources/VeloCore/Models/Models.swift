@@ -410,6 +410,7 @@ public struct AppSettings: Codable, Equatable {
     public var showPreviewPane: Bool
     public var projectDirectories: [String]
     public var projectEditorApp: String
+    public var skillDirectoryDefaultsVersion: Int
 
     public init(
         mainHotKey: HotKeyConfig = .defaultMain,
@@ -424,7 +425,8 @@ public struct AppSettings: Codable, Equatable {
         launchAtLogin: Bool = false,
         showPreviewPane: Bool = true,
         projectDirectories: [String] = AppSettings.defaultProjectDirectories,
-        projectEditorApp: String = AppSettings.defaultProjectEditorApp
+        projectEditorApp: String = AppSettings.defaultProjectEditorApp,
+        skillDirectoryDefaultsVersion: Int = AppSettings.currentSkillDirectoryDefaultsVersion
     ) {
         self.mainHotKey = mainHotKey
         self.clipboardHotKey = clipboardHotKey
@@ -439,6 +441,7 @@ public struct AppSettings: Codable, Equatable {
         self.showPreviewPane = showPreviewPane
         self.projectDirectories = projectDirectories
         self.projectEditorApp = projectEditorApp
+        self.skillDirectoryDefaultsVersion = skillDirectoryDefaultsVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -449,7 +452,16 @@ public struct AppSettings: Codable, Equatable {
         self.maxClipboardItems = try c.decodeIfPresent(Int.self, forKey: .maxClipboardItems) ?? 300
         self.clipboardEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardEnabled) ?? true
         self.autoPasteOnSelect = try c.decodeIfPresent(Bool.self, forKey: .autoPasteOnSelect) ?? true
-        self.skillDirectories = try c.decodeIfPresent([String].self, forKey: .skillDirectories) ?? AppSettings.defaultSkillDirectories
+        var dirs = try c.decodeIfPresent([String].self, forKey: .skillDirectories) ?? AppSettings.defaultSkillDirectories
+        let defaultsVersion = try c.decodeIfPresent(Int.self, forKey: .skillDirectoryDefaultsVersion) ?? 1
+        if defaultsVersion < AppSettings.currentSkillDirectoryDefaultsVersion {
+            // 旧版本配置补齐新增的常见 Skill 目录，保留已有顺序与自定义目录
+            for dir in AppSettings.defaultSkillDirectories where !dirs.contains(dir) {
+                dirs.append(dir)
+            }
+        }
+        self.skillDirectories = dirs
+        self.skillDirectoryDefaultsVersion = AppSettings.currentSkillDirectoryDefaultsVersion
         self.preferredAICLI = try c.decodeIfPresent(String.self, forKey: .preferredAICLI) ?? ""
         self.customAICLITemplate = try c.decodeIfPresent(String.self, forKey: .customAICLITemplate) ?? ""
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
@@ -477,6 +489,8 @@ public struct AppSettings: Codable, Equatable {
         return candidates.first { FileManager.default.fileExists(atPath: $0) } ?? ""
     }
 
+    public static let currentSkillDirectoryDefaultsVersion = 2
+
     public static var defaultSkillDirectories: [String] {
         [
             "~/.gemini/config/skills",
@@ -484,7 +498,15 @@ public struct AppSettings: Codable, Equatable {
             "~/.gemini/antigravity/builtin/skills",
             "~/.claude/skills",
             "~/.codex/skills",
-            "~/.cursor/skills"
+            "~/.cursor/skills",
+            "~/.codebuddy/skills",
+            "~/.workbuddy/skills",
+            "~/.trae-cn/skills",
+            "~/.copilot/skills",
+            "~/.qoder/skills",
+            "~/.dsh/skills",
+            "~/.gemini/antigravity-ide/skills",
+            "~/.gemini/antigravity/skills"
         ]
     }
 }

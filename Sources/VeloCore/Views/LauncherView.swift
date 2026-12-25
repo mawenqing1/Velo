@@ -396,16 +396,18 @@ public struct LauncherView: View {
 
                 Spacer(minLength: 4)
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if state.selectedIndex != index {
-                    state.selectAndSync(index: index)
-                }
-            }
-            .highPriorityGesture(
-                TapGesture(count: 2).onEnded {
-                    state.activateItemAt(index, secondary: false)
-                }
+            .overlay(
+                RowClickCatcher(
+                    onSingle: {
+                        if state.selectedIndex != index {
+                            state.selectAndSync(index: index)
+                        }
+                    },
+                    onDouble: {
+                        state.activateItemAt(index, secondary: false)
+                    }
+                )
+                .accessibilityHidden(true)
             )
             .accessibilityElement(children: .combine)
             .accessibilityLabel(item.subtitle.isEmpty ? item.title : "\(item.title)，\(item.subtitle)")
@@ -658,5 +660,42 @@ private struct WindowSizeSyncView: NSViewRepresentable {
             frame.origin.y = oldFrame.maxY - frame.height
             window.setFrame(frame, display: true)
         }
+    }
+}
+
+/// 用 AppKit 点击事件区分单击/双击，避免 SwiftUI 双击手势拖慢单击选中
+private struct RowClickCatcher: NSViewRepresentable {
+    let onSingle: () -> Void
+    let onDouble: () -> Void
+
+    func makeNSView(context: Context) -> RowClickView {
+        let view = RowClickView()
+        view.onSingle = onSingle
+        view.onDouble = onDouble
+        return view
+    }
+
+    func updateNSView(_ nsView: RowClickView, context: Context) {
+        nsView.onSingle = onSingle
+        nsView.onDouble = onDouble
+    }
+}
+
+private final class RowClickView: NSView {
+    var onSingle: (() -> Void)?
+    var onDouble: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 {
+            onDouble?()
+        } else {
+            onSingle?()
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
     }
 }

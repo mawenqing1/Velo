@@ -47,6 +47,8 @@ public final class SkillScanner {
             let sourceLabel = labelForDirectory(rawDir)
 
             for child in children.sorted() {
+                // 忽略隐藏目录与备份目录
+                if child.hasPrefix(".") || child.contains(".bak-") { continue }
                 let skillDir = (expanded as NSString).appendingPathComponent(child)
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: skillDir, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -88,9 +90,9 @@ public final class SkillScanner {
             }
         }
 
+        // 默认按名称排序，是否带脚本不参与优先级（使用频率由检索层计算）
         return results.sorted { a, b in
-            if a.hasScripts != b.hasScripts { return a.hasScripts }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
     }
 
@@ -266,6 +268,14 @@ public final class SkillScanner {
         if dir.contains(".claude") { return "Claude" }
         if dir.contains(".codex") { return "Codex" }
         if dir.contains(".cursor") { return "Cursor" }
+        if dir.contains(".codebuddy") { return "CodeBuddy" }
+        if dir.contains(".workbuddy") { return "WorkBuddy" }
+        if dir.contains(".trae-cn") { return "Trae CN" }
+        if dir.contains(".copilot") { return "Copilot" }
+        if dir.contains(".qoder") { return "Qoder" }
+        if dir.contains(".dsh") { return "DeepSeek Shell" }
+        if dir.contains(".gemini/antigravity-ide") { return "Antigravity IDE" }
+        if dir.contains(".gemini/antigravity") { return "Antigravity" }
         return (dir as NSString).lastPathComponent
     }
 
