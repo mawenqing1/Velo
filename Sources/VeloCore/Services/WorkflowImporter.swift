@@ -2,6 +2,11 @@ import Foundation
 
 /// 兼容 Alfred 5 workflow (.alfredworkflow / info.plist) 的解析与导入
 public enum WorkflowImporter {
+    private static let maxEntries = 5000
+    private static let maxTotalBytes: Int64 = 100 * 1024 * 1024
+    private static let maxScriptFileBytes = 512 * 1024
+    private static let maxMetadataCache = 128
+
     /// 扫描本机 Alfred 5 默认偏好目录中的工作流
     public static func scanInstalledAlfredWorkflows() -> [WorkflowItem] {
         let base = "\(NSHomeDirectory())/Library/Application Support/Alfred/Alfred.alfredpreferences/workflows"
@@ -18,22 +23,47 @@ public enum WorkflowImporter {
         return items
     }
 
-    /// 导入 .alfredworkflow 压缩包
+    /// 校验并导入 .alfredworkflow 压缩包（必须在后台线程调用以避免阻塞 UI）
     public static func importArchive(at archiveURL: URL) -> [WorkflowItem] {
         let fm = FileManager.default
+        // 仅允许普通文件，拒绝目录或符号链接
+        guard let attrs = try? fm.attributesOfItem(atPath: archiveURL.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            return []
+        }
+
+        // 解压前先通过 unzip -Z -l 校验中央目录（防 Zip-Bomb / 路径穿越 / 符号链接）
+        guard prevalidateArchive(at: archiveURL) else { return [] }
+
         let tempDir = fm.temporaryDirectory.appendingPathComponent("velo-wf-\(UUID().uuidString)")
-        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        do {
+            try fm.createDirectory(
+                at: tempDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            return []
+        }
         defer { try? fm.removeItem(at: tempDir) }
 
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        unzip.arguments = ["-o", archiveURL.path, "-d", tempDir.path]
-        unzip.standardOutput = Pipe()
-        unzip.standardError = Pipe()
+        unzip.arguments = ["-qq", "-o", "--", archiveURL.path, "-d", tempDir.path]
+        unzip.standardInput = FileHandle.nullDevice
+        unzip.standardOutput = FileHandle.nullDevice
+        unzip.standardError = FileHandle.nullDevice
+
+        let timeoutItem = DispatchWorkItem {
+            if unzip.isRunning { unzip.terminate() }
+        }
         do {
             try unzip.run()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: timeoutItem)
             unzip.waitUntilExit()
+            timeoutItem.cancel()
         } catch {
+            timeoutItem.cancel()
             return []
         }
         guard unzip.terminationStatus == 0 else { return [] }
@@ -53,14 +83,12 @@ public enum WorkflowImporter {
         let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
         let sanitized = String(rawName.filter { allowed.contains($0) })
         let baseName = (sanitized.isEmpty || sanitized == "." || sanitized == "..") ? "workflow" : sanitized
-        let suffix = String(UUID().uuidString.prefix(8))
-        let directoryName = "\(baseName)-\(suffix)"
+        let directoryName = "\(baseName)-\(UUID().uuidString.prefix(8))"
 
-        // 持久化到独立目录，避免覆盖旧导入源
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let workflowsRoot = appSupport.appendingPathComponent("Velo/workflows", isDirectory: true)
-        try? fm.createDirectory(at: workflowsRoot, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: workflowsRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let destRoot = workflowsRoot.appendingPathComponent(directoryName, isDirectory: true)
         do {
             try fm.copyItem(at: tempDir, to: destRoot)
@@ -71,25 +99,124 @@ public enum WorkflowImporter {
         return parseInfoPlist(at: destRoot.appendingPathComponent("info.plist").path, workflowDir: destRoot.path)
     }
 
+    /// 异步导入 .alfredworkflow 压缩包，结果回主线程
+    public static func importArchiveAsync(at archiveURL: URL, completion: @escaping ([WorkflowItem]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let items = importArchive(at: archiveURL)
+            DispatchQueue.main.async {
+                completion(items)
+            }
+        }
+    }
+
+    private static func prevalidateArchive(at archiveURL: URL) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        proc.arguments = ["-Z", "-l", "--", archiveURL.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+
+        let timeoutItem = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() }
+        }
+        do {
+            try proc.run()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10, execute: timeoutItem)
+        } catch {
+            timeoutItem.cancel()
+            return false
+        }
+        var outputData = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            outputData.append(chunk)
+            if outputData.count > 2 * 1024 * 1024 {
+                if proc.isRunning { proc.terminate() }
+                timeoutItem.cancel()
+                return false
+            }
+        }
+        proc.waitUntilExit()
+        timeoutItem.cancel()
+        guard proc.terminationStatus == 0 else { return false }
+
+        let listing = String(decoding: outputData, as: UTF8.self)
+        var entryCount = 0
+        var totalBytes: Int64 = 0
+        for line in listing.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // zipinfo -l 格式: perms ver os size type comp date time path...
+            guard let first = trimmed.first,
+                  first == "-" || first == "d" || first == "l" || first == "p" || first == "c" || first == "b" else {
+                continue
+            }
+            // 拒绝符号链接、FIFO、设备节点
+            if first == "l" || first == "p" || first == "c" || first == "b" {
+                return false
+            }
+            let parts = trimmed.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 9, let size = Int64(parts[3]), size >= 0 else {
+                continue
+            }
+            let entryPath = String(parts[8])
+            if entryPath.hasPrefix("/") || entryPath.hasPrefix("~") || entryPath.split(separator: "/").contains("..") {
+                return false
+            }
+            entryCount += 1
+            totalBytes += size
+            if entryCount > maxEntries || totalBytes > maxTotalBytes {
+                return false
+            }
+        }
+        return entryCount > 0
+    }
+
     private static func validateExtractedDirectory(_ directory: URL) -> Bool {
         let fm = FileManager.default
+        let resolvedRoot = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
         guard let enumerator = fm.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isSymbolicLinkKey, .fileSizeKey],
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .fileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey, .isDirectoryKey],
             options: []
         ) else { return false }
-        var totalSize = 0
+
+        var totalSize: Int64 = 0
         var fileCount = 0
         for case let url as URL in enumerator {
             fileCount += 1
-            if fileCount > 5000 { return false }
-            if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey]) {
+            if fileCount > maxEntries { return false }
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved != resolvedRoot && !resolved.hasPrefix(rootPrefix) {
+                return false
+            }
+            if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey, .isDirectoryKey]) {
                 if values.isSymbolicLink == true { return false }
-                totalSize += values.fileSize ?? 0
-                if totalSize > 100 * 1024 * 1024 { return false }
+                if values.isRegularFile != true && values.isDirectory != true { return false }
+                let size = Int64(max(values.fileSize ?? 0, values.totalFileAllocatedSize ?? 0))
+                totalSize += size
+                if totalSize > maxTotalBytes { return false }
             }
         }
         return true
+    }
+
+    /// 校验并解析位于 rootDirectory 真实路径内的文件（防符号链接越界）
+    public static func resolveSafePath(_ rawPath: String, within rootDirectory: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let candidate = expanded.hasPrefix("/")
+            ? expanded
+            : (rootDirectory as NSString).appendingPathComponent(expanded)
+        let resolvedRoot = URL(fileURLWithPath: rootDirectory).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedFile = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+        guard resolvedFile.hasPrefix(prefix) else { return nil }
+        return resolvedFile
     }
 
     /// 解析 Alfred info.plist 提取 Keyword + Script / Script Filter
@@ -171,57 +298,52 @@ public enum WorkflowImporter {
         return items
     }
 
-    /// 读取工作流目录 info.plist 中的变量与版本（兼容旧版本已导入数据）
+    /// 读取工作流目录 info.plist 中的变量与版本（带 mtime 失效与容量上限）
     public static func loadWorkflowMetadata(from directory: String) -> (variables: [String: String], version: String?) {
+        let plistPath = (directory as NSString).appendingPathComponent("info.plist")
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: plistPath))?[.modificationDate] as? Date
+
         metadataLock.lock()
-        if let cached = metadataCache[directory] {
+        if let cached = metadataCache[directory], cached.mtime == mtime {
             metadataLock.unlock()
-            return cached
+            return (cached.variables, cached.version)
         }
         metadataLock.unlock()
 
-        let plistPath = (directory as NSString).appendingPathComponent("info.plist")
         var result: (variables: [String: String], version: String?) = ([:], nil)
         if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
            let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
             let rawVariables = dict["variables"] as? [String: Any] ?? [:]
-            let variables = rawVariables.reduce(into: [String: String]()) { result, pair in
-                if let text = pair.value as? String {
-                    result[pair.key] = text
-                } else {
-                    result[pair.key] = String(describing: pair.value)
-                }
+            let variables = rawVariables.reduce(into: [String: String]()) { acc, pair in
+                acc[pair.key] = (pair.value as? String) ?? String(describing: pair.value)
             }
             result = (variables, dict["version"] as? String)
         }
+
         metadataLock.lock()
-        metadataCache[directory] = result
+        if metadataCache.count >= maxMetadataCache {
+            metadataCache.removeAll()
+        }
+        metadataCache[directory] = (mtime, result.variables, result.version)
         metadataLock.unlock()
         return result
     }
 
     private static let metadataLock = NSLock()
-    private static var metadataCache: [String: (variables: [String: String], version: String?)] = [:]
+    private static var metadataCache: [String: (mtime: Date?, variables: [String: String], version: String?)] = [:]
 
-    /// 沿默认连接关系查找 Script Filter 之后的第一个脚本动作
-    /// 解析内联 script 或 workflowDir 内的 scriptfile（拒绝越界路径）
+    /// 解析内联 script 或 workflowDir 真实边界内的 scriptfile（防符号链接越界）
     private static func resolveScript(cfg: [String: Any], workflowDir: String) -> String? {
-        if let rawFile = cfg["scriptfile"] as? String {
-            let file = rawFile.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !file.isEmpty {
-                let expanded = (file as NSString).expandingTildeInPath
-                let candidate: String
-                if expanded.hasPrefix("/") {
-                    candidate = expanded
-                } else {
-                    candidate = (workflowDir as NSString).appendingPathComponent(expanded)
+        if let rawFile = cfg["scriptfile"] as? String,
+           let safeFile = resolveSafePath(rawFile, within: workflowDir) {
+            let fm = FileManager.default
+            if let attrs = try? fm.attributesOfItem(atPath: safeFile),
+               (attrs[.type] as? FileAttributeType) == .typeRegular,
+               let size = attrs[.size] as? Int64, size <= maxScriptFileBytes {
+                if fm.isExecutableFile(atPath: safeFile) {
+                    return "\(SkillRunner.shellEscape(safeFile)) \"$@\""
                 }
-                let standardDir = (workflowDir as NSString).standardizingPath
-                let standardFile = (candidate as NSString).standardizingPath
-                let prefix = standardDir.hasSuffix("/") ? standardDir : standardDir + "/"
-                if standardFile.hasPrefix(prefix),
-                   let content = try? String(contentsOfFile: standardFile, encoding: .utf8),
-                   !content.isEmpty {
+                if let content = try? String(contentsOfFile: safeFile, encoding: .utf8), !content.isEmpty {
                     return content
                 }
             }

@@ -38,7 +38,9 @@ public final class ToastHUD {
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
             let visible = screen.visibleFrame
             let x = visible.midX - panelSize.width / 2
-            let y = visible.maxY - panelSize.height - 28
+            // 启动器面板可见时放到屏幕底部，避免遮挡顶部搜索框
+            let panelVisible = NSApp.windows.contains { $0 is LauncherPanel && $0.isVisible }
+            let y = panelVisible ? visible.minY + 80 : visible.maxY - panelSize.height - 28
             panel.setFrameOrigin(NSPoint(x: x, y: y))
         }
         panel.alphaValue = 1

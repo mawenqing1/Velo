@@ -35,15 +35,27 @@ public final class LauncherPanel: NSPanel {
 
     public override func resignKey() {
         super.resignKey()
+        guard isVisible else { return }
         onHideRequested?()
+    }
+
+    /// 展示前同步目标尺寸，避免先按默认宽度显示再闪跳
+    public func syncContentSize(showRightPane: Bool) {
+        let target = NSSize(width: showRightPane ? 840 : 620, height: 520)
+        guard abs(frame.width - target.width) > 0.5 || abs(frame.height - target.height) > 0.5 else { return }
+        setContentSize(target)
     }
 
     public func positionOnActiveScreen() {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { return }
-        let x = visible.midX - frame.width / 2
-        let y = visible.maxY - frame.height - visible.height * 0.14
-        setFrameOrigin(NSPoint(x: x, y: max(visible.minY + 40, y)))
+        let margin: CGFloat = 20
+        let x = min(max(visible.minX + margin, visible.midX - frame.width / 2), max(visible.minX + margin, visible.maxX - frame.width - margin))
+        let preferredY = visible.maxY - frame.height - visible.height * 0.14
+        let minY = visible.minY + 40
+        let maxY = max(minY, visible.maxY - frame.height - margin)
+        let y = min(max(minY, preferredY), maxY)
+        setFrameOrigin(NSPoint(x: x, y: y))
     }
 }

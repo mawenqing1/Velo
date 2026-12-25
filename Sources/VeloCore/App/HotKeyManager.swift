@@ -17,15 +17,15 @@ public final class HotKeyManager {
     private var localFlagsMonitor: Any?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
     private var lastModifierDownAt: Date?
     private var lastModifierUpAt: Date?
+    private var lastModifierKeyCode: UInt16?
     private var modifierIsDown = false
     private var keyPressedDuringModifier = false
 
-    private static var sharedCallbackTarget: HotKeyManager?
-
     public init() {
-        HotKeyManager.sharedCallbackTarget = self
         installHandler()
     }
 
@@ -43,7 +43,12 @@ public final class HotKeyManager {
         var errorMessage: String?
 
         if main.isDoubleTapModifier {
-            installDoubleTapMonitors()
+            if !ClipboardManager.isAccessibilityTrusted {
+                // 无辅助功能权限时收不到按键事件，双击 ⌘ 会误触发，直接拒绝注册
+                errorMessage = "双击 ⌘ 需要辅助功能权限，请先在系统设置中授权 Velo"
+            } else {
+                installDoubleTapMonitors()
+            }
         } else {
             let mainID = EventHotKeyID(signature: fourCharCode("VELO"), id: 1)
             let status = RegisterEventHotKey(main.keyCode, main.modifiers, mainID, GetApplicationEventTarget(), 0, &mainHotKeyRef)
@@ -75,15 +80,18 @@ public final class HotKeyManager {
             UnregisterEventHotKey(ref)
             clipHotKeyRef = nil
         }
-        for monitor in [globalFlagsMonitor, localFlagsMonitor, globalKeyMonitor, localKeyMonitor] {
+        for monitor in [globalFlagsMonitor, localFlagsMonitor, globalKeyMonitor, localKeyMonitor, globalMouseMonitor, localMouseMonitor] {
             if let monitor { NSEvent.removeMonitor(monitor) }
         }
         globalFlagsMonitor = nil
         localFlagsMonitor = nil
         globalKeyMonitor = nil
         localKeyMonitor = nil
+        globalMouseMonitor = nil
+        localMouseMonitor = nil
         lastModifierDownAt = nil
         lastModifierUpAt = nil
+        lastModifierKeyCode = nil
         modifierIsDown = false
         keyPressedDuringModifier = false
     }
@@ -102,8 +110,12 @@ public final class HotKeyManager {
                 self.modifierIsDown = true
                 self.keyPressedDuringModifier = false
                 self.lastModifierDownAt = now
+                // 要求左右同一侧修饰键完成双击
+                if let prevKey = self.lastModifierKeyCode, prevKey != event.keyCode {
+                    self.lastModifierUpAt = nil
+                }
+                self.lastModifierKeyCode = event.keyCode
             } else if !isOnlyTargetDown && !isAllUp {
-                // 按下了其他修饰键，取消双击判定
                 self.modifierIsDown = false
                 self.lastModifierUpAt = nil
                 self.keyPressedDuringModifier = true
@@ -113,6 +125,7 @@ public final class HotKeyManager {
                 if !self.keyPressedDuringModifier && heldShort {
                     if let prevUp = self.lastModifierUpAt, now.timeIntervalSince(prevUp) < 0.42 {
                         self.lastModifierUpAt = nil
+                        self.lastModifierKeyCode = nil
                         DispatchQueue.main.async {
                             self.onMainHotKey?()
                         }
@@ -125,7 +138,7 @@ public final class HotKeyManager {
             }
         }
 
-        let handleKey: (NSEvent) -> Void = { [weak self] _ in
+        let interrupt: (NSEvent) -> Void = { [weak self] _ in
             self?.keyPressedDuringModifier = true
             self?.lastModifierUpAt = nil
         }
@@ -135,9 +148,16 @@ public final class HotKeyManager {
             handleFlags(event)
             return event
         }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handleKey)
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: interrupt)
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            handleKey(event)
+            interrupt(event)
+            return event
+        }
+        // 拦截 ⌘+点击/滚轮，避免浏览器连续开新标签页误触发双击 ⌘
+        let mouseMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseMask, handler: interrupt)
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseMask) { event in
+            interrupt(event)
             return event
         }
     }
@@ -152,7 +172,9 @@ public final class HotKeyManager {
 
     private func installHandler() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let callback: EventHandlerUPP = { _, event, _ in
+        let callback: EventHandlerUPP = { _, event, userData in
+            guard let userData else { return noErr }
+            let target = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
             var hotKeyID = EventHotKeyID()
             let status = GetEventParameter(
                 event,
@@ -163,7 +185,7 @@ public final class HotKeyManager {
                 nil,
                 &hotKeyID
             )
-            if status == noErr, let target = HotKeyManager.sharedCallbackTarget {
+            if status == noErr {
                 DispatchQueue.main.async {
                     if hotKeyID.id == 1 {
                         target.onMainHotKey?()
@@ -174,7 +196,8 @@ public final class HotKeyManager {
             }
             return noErr
         }
-        InstallEventHandler(GetApplicationEventTarget(), callback, 1, &eventType, nil, &eventHandlerRef)
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetApplicationEventTarget(), callback, 1, &eventType, userData, &eventHandlerRef)
     }
 
     private func fourCharCode(_ string: String) -> OSType {
@@ -183,6 +206,17 @@ public final class HotKeyManager {
             result = (result << 8) + OSType(byte)
         }
         return result
+    }
+
+    /// 常见危险系统快捷键，避免全局劫持
+    public static func isReservedSystemHotKey(_ config: HotKeyConfig) -> Bool {
+        guard !config.isDoubleTapModifier else { return false }
+        let cmdOnly = config.modifiers == UInt32(cmdKey)
+        if cmdOnly {
+            let reservedKeys: Set<UInt32> = [8, 9, 7, 12, 13, 0, 6, 43, 4] // C, V, X, Q, W, A, Z, ,, H
+            return reservedKeys.contains(config.keyCode)
+        }
+        return false
     }
 
     /// 将 NSEvent 转换为 HotKeyConfig（用于设置页录制快捷键）
@@ -204,12 +238,37 @@ public final class HotKeyManager {
     private static func keyDisplayName(for keyCode: UInt16, characters: String?) -> String {
         switch keyCode {
         case 49: return "Space"
-        case 36: return "↩"
+        case 36, 76: return "↩"
         case 53: return "Esc"
         case 48: return "Tab"
         case 51: return "⌫"
+        case 117: return "⌦"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
+        case 115: return "Home"
+        case 119: return "End"
+        case 116: return "PgUp"
+        case 121: return "PgDn"
+        case 122: return "F1"
+        case 120: return "F2"
+        case 99: return "F3"
+        case 118: return "F4"
+        case 96: return "F5"
+        case 97: return "F6"
+        case 98: return "F7"
+        case 100: return "F8"
+        case 101: return "F9"
+        case 109: return "F10"
+        case 103: return "F11"
+        case 111: return "F12"
         default:
-            return characters?.uppercased() ?? ""
+            guard let chars = characters, !chars.isEmpty,
+                  let scalar = chars.unicodeScalars.first, scalar.value >= 0x20 && scalar.value < 0xF700 else {
+                return ""
+            }
+            return chars.uppercased()
         }
     }
 }

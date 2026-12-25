@@ -201,7 +201,7 @@ public struct SettingsView: View {
 
             Section("code 项目快速打开") {
                 HStack {
-                    TextField("默认编辑器路径", text: $store.settings.projectEditorApp)
+                    TextField("默认编辑器路径（留空使用系统默认应用）", text: $store.settings.projectEditorApp)
                         .font(.system(.body, design: .monospaced))
                     Button("选择...") {
                         chooseEditorApp()
@@ -222,7 +222,7 @@ public struct SettingsView: View {
                     }
                 }
                 HStack {
-                    TextField("添加项目目录，例如 ~/Documents/owner", text: $newProjectDir)
+                    TextField("添加项目目录，例如 ~/my-projects", text: $newProjectDir)
                         .onSubmit { addProjectDirectory() }
                     Button("添加") {
                         addProjectDirectory()
@@ -237,6 +237,11 @@ public struct SettingsView: View {
                     Button("立即重新索引") {
                         state.refreshIndexes()
                     }
+                }
+                if let err = store.lastError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundColor(.red)
                 }
             }
         }
@@ -315,7 +320,7 @@ public struct SettingsView: View {
             Section("搜索引擎列表（可直接编辑）") {
                 ForEach($store.webEngines) { $engine in
                     HStack {
-                        Toggle("", isOn: $engine.isEnabled).labelsHidden()
+                        Toggle("", isOn: $engine.isEnabled).labelsHidden().accessibilityLabel("启用搜索引擎 \(engine.name)")
                         TextField("关键词", text: $engine.keyword)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 56)
@@ -476,7 +481,7 @@ public struct SettingsView: View {
                 } else {
                     ForEach($store.workflows) { $wf in
                         HStack {
-                            Toggle("", isOn: $wf.isEnabled).labelsHidden()
+                            Toggle("", isOn: $wf.isEnabled).labelsHidden().accessibilityLabel("启用工作流 \(wf.name)")
                             TextField("关键词", text: $wf.keyword)
                                 .font(.system(.body, design: .monospaced))
                                 .frame(width: 70)
@@ -528,11 +533,19 @@ public struct SettingsView: View {
         recordingTarget = target
         hotKeyWarning = ""
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // 输入法组词期间不拦截按键
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() {
+                return event
+            }
             if event.keyCode == 53 {
                 stopRecording()
                 return nil
             }
             if let cfg = HotKeyManager.hotKeyConfig(from: event) {
+                if HotKeyManager.isReservedSystemHotKey(cfg) {
+                    hotKeyWarning = "该组合键为系统常用快捷键，请更换"
+                    return nil
+                }
                 let other = target == .main
                     ? state.store.settings.clipboardHotKey
                     : state.store.settings.mainHotKey
@@ -659,11 +672,13 @@ public struct SettingsView: View {
         panel.canChooseDirectories = false
         panel.message = "请选择 .alfredworkflow 文件"
         if panel.runModal() == .OK, let url = panel.url {
-            let imported = WorkflowImporter.importArchive(at: url)
-            if imported.isEmpty {
-                importMessage = "未能在所选文件中解析出支持的 Keyword/Script 工作流。"
-            } else {
-                importWorkflows(imported)
+            importMessage = "正在后台校验并导入工作流..."
+            WorkflowImporter.importArchiveAsync(at: url) { imported in
+                if imported.isEmpty {
+                    importMessage = "未能在所选文件中解析出支持的 Keyword/Script 工作流。"
+                } else {
+                    importWorkflows(imported)
+                }
             }
         }
     }

@@ -45,55 +45,111 @@ public enum FileSearchService {
         }.prefix(limit).map { $0 }
     }
 
-    /// 使用 macOS Spotlight (mdfind) 按文件名搜索
-    public static func search(query rawQuery: String, limit: Int = 25) -> [FileEntry] {
+    /// 使用 macOS Spotlight (mdfind) 按文件名搜索，支持增量读取、超时强杀与取消
+    public static func search(
+        query rawQuery: String,
+        limit: Int = 25,
+        isCancelled: (() -> Bool)? = nil
+    ) -> [FileEntry] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard query.count >= 2 else { return [] }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
         proc.arguments = ["-name", query]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
 
         do {
             try proc.run()
         } catch {
             return []
         }
-        let timeoutItem = DispatchWorkItem {
-            if proc.isRunning {
-                proc.terminate()
+
+        let stateLock = NSLock()
+        var exited = false
+        let killItem = DispatchWorkItem {
+            stateLock.lock()
+            let alive = !exited && proc.isRunning
+            stateLock.unlock()
+            if alive {
+                kill(proc.processIdentifier, SIGKILL)
             }
         }
+        let timeoutItem = DispatchWorkItem {
+            stateLock.lock()
+            let alive = !exited && proc.isRunning
+            stateLock.unlock()
+            guard alive else { return }
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5, execute: killItem)
+        }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeoutItem)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        timeoutItem.cancel()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
 
         let fm = FileManager.default
-        let lines = output.split(separator: "\n").map(String.init)
+        let handle = pipe.fileHandleForReading
         var results: [FileEntry] = []
-        for path in lines {
-            if results.count >= limit { break }
+        var remainder = Data()
+        var totalRead = 0
+        let maxReadBytes = 1_000_000
+        let newline = UInt8(ascii: "\n")
+
+        func processLine(_ lineData: Data) {
+            guard results.count < limit, !lineData.isEmpty else { return }
+            let path = String(decoding: lineData, as: UTF8.self)
             if path.contains("/Library/Caches/") || path.contains("/.git/") || path.contains("/node_modules/") {
-                continue
+                return
             }
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return }
             results.append(FileEntry(
                 name: (path as NSString).lastPathComponent,
                 path: path,
                 isDirectory: isDir.boolValue
             ))
         }
-        return results
+
+        while results.count < limit && totalRead < maxReadBytes {
+            if isCancelled?() == true { break }
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            totalRead += chunk.count
+            remainder.append(chunk)
+            while let idx = remainder.firstIndex(of: newline) {
+                let line = remainder[remainder.startIndex..<idx]
+                processLine(Data(line))
+                remainder.removeSubrange(remainder.startIndex...idx)
+                if results.count >= limit { break }
+            }
+        }
+        if results.count < limit && !remainder.isEmpty && isCancelled?() != true {
+            processLine(remainder)
+        }
+
+        if proc.isRunning {
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: killItem)
+        }
+        proc.waitUntilExit()
+        stateLock.lock()
+        exited = true
+        stateLock.unlock()
+        timeoutItem.cancel()
+        killItem.cancel()
+
+        return isCancelled?() == true ? [] : results
     }
 
     private static let metadataLock = NSLock()
     private static var metadataCache: [String: (Date, [(String, String)])] = [:]
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df
+    }()
 
     /// 获取文件基础元信息，用于右侧预览栏展示（短时缓存避免 body 重复 IO）
     public static func fileMetadata(at path: String) -> [(String, String)] {
@@ -111,15 +167,13 @@ public enum FileSearchService {
             let formatted = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
             lines.append(("大小", formatted))
         }
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm"
+        metadataLock.lock()
         if let mod = attrs[.modificationDate] as? Date {
-            lines.append(("修改时间", df.string(from: mod)))
+            lines.append(("修改时间", dateFormatter.string(from: mod)))
         }
         if let type = attrs[.type] as? FileAttributeType {
             lines.append(("类型", type == .typeDirectory ? "文件夹" : "文件"))
         }
-        metadataLock.lock()
         metadataCache[path] = (Date(), lines)
         if metadataCache.count > 200 {
             metadataCache.removeAll()

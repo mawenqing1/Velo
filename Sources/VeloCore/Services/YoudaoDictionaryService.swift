@@ -33,7 +33,19 @@ public enum YoudaoDictionaryService {
     private static var cacheOrder: [String] = []
     private static var failedAt: [String: Date] = [:]
     private static var inFlight: [String: [(YoudaoDictionaryEnrichment?) -> Void]] = [:]
+    private static var activeTasks: [String: URLSessionDataTask] = [:]
     private static let maxCacheCount = 200
+    private static let maxQueryLength = 200
+    private static let maxResponseBytes = 512 * 1024
+    private static let maxCandidates = 20
+    private static let maxDefinitions = 20
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
 
     public static func isYoudaoWorkflow(_ wf: WorkflowItem) -> Bool {
         let bundle = wf.bundleId.lowercased()
@@ -45,68 +57,85 @@ public enum YoudaoDictionaryService {
 
     public static func fetch(query: String, completion: @escaping (YoudaoDictionaryEnrichment?) -> Void) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            completion(nil)
+        guard !trimmed.isEmpty, trimmed.count <= maxQueryLength else {
+            DispatchQueue.main.async { completion(nil) }
             return
         }
+        let cacheKey = trimmed.lowercased()
+
         cacheLock.lock()
-        if let cached = cache[trimmed] {
+        if let cached = cache[cacheKey] {
+            // LRU 刷新访问顺序
+            if let idx = cacheOrder.firstIndex(of: cacheKey) {
+                cacheOrder.remove(at: idx)
+            }
+            cacheOrder.append(cacheKey)
             cacheLock.unlock()
-            completion(cached)
+            DispatchQueue.main.async { completion(cached) }
             return
         }
-        if let failed = failedAt[trimmed], Date().timeIntervalSince(failed) < 5 {
+        if let failed = failedAt[cacheKey], Date().timeIntervalSince(failed) < 5 {
             cacheLock.unlock()
-            completion(nil)
+            DispatchQueue.main.async { completion(nil) }
             return
         }
-        if inFlight[trimmed] != nil {
-            inFlight[trimmed]?.append(completion)
+        if inFlight[cacheKey] != nil {
+            inFlight[cacheKey]?.append(completion)
             cacheLock.unlock()
             return
         }
-        inFlight[trimmed] = [completion]
+        inFlight[cacheKey] = [completion]
         cacheLock.unlock()
 
         var components = URLComponents(string: "https://dict.youdao.com/jsonapi")
         components?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
         guard let url = components?.url else {
-            finish(trimmed, result: nil)
+            DispatchQueue.main.async { finish(cacheKey, result: nil) }
             return
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
             guard error == nil,
-                  let data, !data.isEmpty,
+                  let data, !data.isEmpty, data.count <= maxResponseBytes,
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
-                DispatchQueue.main.async { finish(trimmed, result: nil) }
+                DispatchQueue.main.async { finish(cacheKey, result: nil) }
                 return
             }
             let parsed = parse(data: data, query: trimmed)
-            DispatchQueue.main.async { finish(trimmed, result: parsed) }
-        }.resume()
+            DispatchQueue.main.async { finish(cacheKey, result: parsed) }
+        }
+        cacheLock.lock()
+        activeTasks[cacheKey] = task
+        cacheLock.unlock()
+        task.resume()
     }
 
-    private static func finish(_ query: String, result: YoudaoDictionaryEnrichment?) {
+    private static func finish(_ cacheKey: String, result: YoudaoDictionaryEnrichment?) {
         cacheLock.lock()
-        let callbacks = inFlight.removeValue(forKey: query) ?? []
+        activeTasks.removeValue(forKey: cacheKey)
+        let callbacks = inFlight.removeValue(forKey: cacheKey) ?? []
         if let result {
-            if cache[query] == nil {
-                cacheOrder.append(query)
+            if let idx = cacheOrder.firstIndex(of: cacheKey) {
+                cacheOrder.remove(at: idx)
             }
-            cache[query] = result
-            failedAt.removeValue(forKey: query)
+            cacheOrder.append(cacheKey)
+            cache[cacheKey] = result
+            failedAt.removeValue(forKey: cacheKey)
             while cacheOrder.count > maxCacheCount {
                 let evicted = cacheOrder.removeFirst()
                 cache.removeValue(forKey: evicted)
             }
         } else {
-            failedAt[query] = Date()
+            failedAt[cacheKey] = Date()
             while failedAt.count > maxCacheCount {
-                failedAt.removeValue(forKey: failedAt.keys.first ?? "")
+                if let oldestKey = failedAt.min(by: { $0.value < $1.value })?.key {
+                    failedAt.removeValue(forKey: oldestKey)
+                } else {
+                    break
+                }
             }
         }
         cacheLock.unlock()
@@ -130,20 +159,19 @@ public enum YoudaoDictionaryService {
                 if candidateList[idx].note == nil, let note, !note.isEmpty {
                     candidateList[idx].note = note
                 }
-            } else {
+            } else if candidateList.count < maxCandidates {
                 candidateIndex[key] = candidateList.count
                 candidateList.append((value, note?.isEmpty == true ? nil : note))
             }
         }
 
-        // web_trans：同词条下的多个候选翻译
+        // web_trans：仅取精确/归一化匹配词条，避免混入无关推荐
         if let webTrans = root["web_trans"] as? [String: Any],
            let entries = webTrans["web-translation"] as? [[String: Any]] {
             let lowerQuery = query.lowercased()
             let normalizedQuery = normalize(query)
             let chosen = entries.first(where: { (($0["key"] as? String)?.lowercased() ?? "") == lowerQuery })
                 ?? entries.first(where: { normalize($0["key"] as? String ?? "") == normalizedQuery })
-                ?? entries.first
             if let chosen, let trans = chosen["trans"] as? [[String: Any]] {
                 for item in trans {
                     if let value = item["value"] as? String {
@@ -183,8 +211,9 @@ public enum YoudaoDictionaryService {
             }
         }
 
-        // ec：英文词条的词典释义
+        // ec：英文词条的词典释义（Set 去重并限制上限）
         var definitions: [String] = []
+        var seenDefs = Set<String>()
         if let ec = root["ec"] as? [String: Any],
            let ecWords = ec["word"] as? [[String: Any]] {
             for ecWord in ecWords {
@@ -192,10 +221,11 @@ public enum YoudaoDictionaryService {
                 for group in trs {
                     guard let trList = group["tr"] as? [[String: Any]] else { continue }
                     for tr in trList {
+                        guard definitions.count < maxDefinitions else { break }
                         guard let l = tr["l"] as? [String: Any] else { continue }
                         let texts = extractStrings(l["i"])
                         let joined = texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !joined.isEmpty, !definitions.contains(joined) {
+                        if !joined.isEmpty, seenDefs.insert(joined).inserted {
                             definitions.append(joined)
                         }
                     }
@@ -213,8 +243,9 @@ public enum YoudaoDictionaryService {
 
     private static func extractPhonetic(_ root: [String: Any]) -> String? {
         func format(us: String?, uk: String?, phone: String?) -> String? {
-            let us = us?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let uk = uk?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimSet = CharacterSet(charactersIn: "/ \t\n\r")
+            let us = us?.trimmingCharacters(in: trimSet) ?? ""
+            let uk = uk?.trimmingCharacters(in: trimSet) ?? ""
             let phone = phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !us.isEmpty, !uk.isEmpty {
                 return us == uk ? "/\(us)/" : "美 /\(us)/ · 英 /\(uk)/"

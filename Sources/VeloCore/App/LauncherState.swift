@@ -59,6 +59,7 @@ public final class LauncherState: ObservableObject {
     private var pendingSearchWork: DispatchWorkItem?
     private var lastIndexRefresh = Date()
     private var indexRefreshRemaining = 0
+    private var indexRefreshGeneration = 0
     private var preparedWorkflowIDs = Set<String>()
     private var lastSyncedSkillPath: String?
     private var lastSyncedArg = ""
@@ -108,23 +109,28 @@ public final class LauncherState: ObservableObject {
     // MARK: - 索引
 
     public func refreshIndexes() {
+        indexRefreshGeneration += 1
+        let generation = indexRefreshGeneration
         lastIndexRefresh = Date()
         indexRefreshRemaining = 2
         appScanner.refresh { [weak self] apps in
-            self?.appCount = apps.count
-            self?.completeIndexRefresh()
+            guard let self, self.indexRefreshGeneration == generation else { return }
+            self.appCount = apps.count
+            self.completeIndexRefresh(generation: generation)
         }
         skillScanner.refresh(directories: store.settings.skillDirectories) { [weak self] skills, clis in
-            self?.allSkills = skills
-            self?.detectedCLIs = clis
-            if let self, self.store.settings.preferredAICLI.isEmpty, let first = clis.first {
+            guard let self, self.indexRefreshGeneration == generation else { return }
+            self.allSkills = skills
+            self.detectedCLIs = clis
+            if self.store.settings.preferredAICLI.isEmpty, let first = clis.first {
                 self.store.settings.preferredAICLI = first.command
             }
-            self?.completeIndexRefresh()
+            self.completeIndexRefresh(generation: generation)
         }
     }
 
-    private func completeIndexRefresh() {
+    private func completeIndexRefresh(generation: Int) {
+        guard indexRefreshGeneration == generation else { return }
         indexRefreshRemaining = max(0, indexRefreshRemaining - 1)
         guard indexRefreshRemaining == 0 else { return }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,6 +161,7 @@ public final class LauncherState: ObservableObject {
         cancelPendingConfirm()
         runner.cancel()
         clipboardManager.stopMonitoring()
+        store.flush()
     }
 
     // MARK: - 面板生命周期
@@ -210,8 +217,9 @@ public final class LauncherState: ObservableObject {
             guard let self, self.searchGeneration == generation else { return }
             if slow {
                 let coordinator = self.coordinator
+                let snapshot = coordinator.makeSnapshot()
                 self.slowSearchQueue.async { [weak self] in
-                    let outcome = coordinator.search(rawQuery: q, forcedMode: mode)
+                    let outcome = coordinator.search(rawQuery: q, forcedMode: mode, snapshot: snapshot)
                     DispatchQueue.main.async {
                         guard let self, self.searchGeneration == generation else { return }
                         self.isLoading = false
@@ -239,8 +247,9 @@ public final class LauncherState: ObservableObject {
         if SearchCoordinator.isSlowQuery(q, forcedMode: mode) {
             isLoading = true
             let coordinator = self.coordinator
+            let snapshot = coordinator.makeSnapshot()
             slowSearchQueue.async { [weak self] in
-                let outcome = coordinator.search(rawQuery: q, forcedMode: mode)
+                let outcome = coordinator.search(rawQuery: q, forcedMode: mode, snapshot: snapshot)
                 DispatchQueue.main.async {
                     guard let self, self.searchGeneration == generation else { return }
                     self.isLoading = false
@@ -751,7 +760,7 @@ public final class LauncherState: ObservableObject {
                 onHidePanel?()
             } else if isDirectory && activeMode == .files
                         && !query.hasPrefix("find ") && !query.hasPrefix("open ")
-                        && (query.trimmingCharacters(in: .whitespaces).hasPrefix("~/") || query.trimmingCharacters(in: .whitespaces).hasPrefix("/") || query.trimmingCharacters(in: .whitespaces) == "~") {
+                        && SearchCoordinator.isFileBrowseQuery(query) {
                 let next = path.hasSuffix("/") ? path : path + "/"
                 query = next
             } else {
@@ -804,10 +813,12 @@ public final class LauncherState: ObservableObject {
             )
 
         case .web(let urlString, _):
-            if let url = URL(string: urlString) {
-                NSWorkspace.shared.open(url)
-                onHidePanel?()
+            guard WebSearchService.isAllowedWebURL(urlString), let url = URL(string: urlString) else {
+                showToast("已拦截不安全的链接")
+                return
             }
+            NSWorkspace.shared.open(url)
+            onHidePanel?()
 
         case .workflow(let wf, let arg):
             store.recordUsage(for: "wf:\(wf.id)")
@@ -996,8 +1007,7 @@ public final class LauncherState: ObservableObject {
     }
 
     private func isBrowseQuery(_ raw: String) -> Bool {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.hasPrefix("~/") || t.hasPrefix("/") || t == "~"
+        SearchCoordinator.isFileBrowseQuery(raw)
     }
 
     private func parentBrowseQuery(_ raw: String) -> String? {
@@ -1014,8 +1024,7 @@ public final class LauncherState: ObservableObject {
 
         if !t.hasSuffix("/") && t != "~" {
             let parent = (expanded as NSString).deletingLastPathComponent
-            if parent.isEmpty { return nil }
-            if parent == "/" { return "/" }
+            if parent.isEmpty || parent == "/" { return nil }
             return display(parent)
         }
 
@@ -1029,8 +1038,7 @@ public final class LauncherState: ObservableObject {
         }
         if basePath == "/" || basePath == home || basePath.isEmpty { return nil }
         let parent = (basePath as NSString).deletingLastPathComponent
-        if parent == basePath || parent.isEmpty { return nil }
-        if parent == "/" { return "/" }
+        if parent == basePath || parent.isEmpty || parent == "/" { return nil }
         return display(parent)
     }
 
@@ -1234,6 +1242,27 @@ public final class LauncherState: ObservableObject {
             guard !text.isEmpty else { return false }
             clipboardManager.copyToPasteboard(text)
             showToast("已复制：\(text)")
+            return true
+        case .calculator(_, let result, _):
+            guard !result.isEmpty else { return false }
+            clipboardManager.copyToPasteboard(result)
+            showToast("已复制结果：\(result)")
+            return true
+        case .clipboard(let entry):
+            guard !entry.content.isEmpty else { return false }
+            clipboardManager.copyToPasteboard(entry.content)
+            showToast("已复制：\(entry.content.prefix(40))")
+            return true
+        case .dictionary(let word, let definition):
+            let text = definition.isEmpty ? word : definition
+            guard !text.isEmpty else { return false }
+            clipboardManager.copyToPasteboard(text)
+            showToast("已复制释义：\(text.prefix(40))")
+            return true
+        case .file(let path, _), .app(let path, _), .project(_, let path, _):
+            guard !path.isEmpty else { return false }
+            clipboardManager.copyToPasteboard(path)
+            showToast("已复制路径")
             return true
         default:
             return false

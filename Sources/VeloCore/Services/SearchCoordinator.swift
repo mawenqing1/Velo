@@ -45,6 +45,26 @@ public enum SearchMode: Equatable {
     }
 }
 
+/// 检索所需的不可变状态快照，在主线程构建后供后台队列安全读取
+public struct SearchSnapshot {
+    public let settings: AppSettings
+    public let webEngines: [WebSearchEngine]
+    public let workflows: [WorkflowItem]
+    public let snippets: [Snippet]
+    public let pinnedSkillPaths: Set<String>
+    public let usageCounts: [String: Int]
+    public let clipboardEntries: [ClipboardEntry]
+    public let clipboardText: String
+    public let skills: [SkillInfo]
+    public let apps: [IndexedApp]
+
+    public func usageBoost(for key: String) -> Double {
+        let count = usageCounts[key, default: 0]
+        guard count > 0 else { return 0 }
+        return min(35.0, log2(Double(count) + 1.0) * 8.0)
+    }
+}
+
 /// 编排全部本地与在线检索源并按相关性加权排序
 public final class SearchCoordinator {
     public let store: SettingsStore
@@ -64,6 +84,22 @@ public final class SearchCoordinator {
         self.clipboardManager = clipboardManager
     }
 
+    /// 必须在主线程调用：一次性抓取可变状态，避免后台检索与主线程并发读写
+    public func makeSnapshot() -> SearchSnapshot {
+        SearchSnapshot(
+            settings: store.settings,
+            webEngines: store.webEngines,
+            workflows: store.workflows,
+            snippets: store.snippets,
+            pinnedSkillPaths: store.pinnedSkillPaths,
+            usageCounts: store.usageCounts,
+            clipboardEntries: clipboardManager.entries,
+            clipboardText: clipboardManager.currentText(),
+            skills: skillScanner.skills,
+            apps: appScanner.apps
+        )
+    }
+
     /// 是否包含会调用外部进程或慢 I/O 的前缀查询
     public static func isSlowQuery(_ rawQuery: String, forcedMode: SearchMode = .all) -> Bool {
         if forcedMode == .clipboard || forcedMode == .skills { return false }
@@ -78,7 +114,7 @@ public final class SearchCoordinator {
             return trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces).count >= 2
         }
         if lower == "code" || lower.hasPrefix("code ") { return true }
-        if trimmed.hasPrefix("~/") || trimmed == "~" { return true }
+        if isFileBrowseQuery(trimmed) { return true }
         return false
     }
 
@@ -94,15 +130,36 @@ public final class SearchCoordinator {
         return query
     }
 
-    public func search(rawQuery: String, forcedMode: SearchMode = .all) -> (mode: SearchMode, items: [SearchItem]) {
+    /// 以 `/` 开头的输入是路径浏览还是 Skills 过滤
+    public static func isFileBrowseQuery(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("~/") || t == "~" { return true }
+        guard t.hasPrefix("/"), t.count > 1 else { return false }
+        // 含二级分隔符（如 /Users/mawenqing）或系统根路径一律按路径浏览
+        if t.dropFirst().contains("/") { return true }
+        let roots = [
+            "/Applications", "/Users", "/Library", "/System", "/private", "/tmp",
+            "/var", "/usr", "/opt", "/Volumes", "/etc", "/bin", "/sbin", "/dev",
+            "/cores", "/Network"
+        ]
+        if roots.contains(where: { t == $0 || t.hasPrefix($0 + "/") }) { return true }
+        return FileManager.default.fileExists(atPath: (t as NSString).expandingTildeInPath)
+    }
+
+    public func search(
+        rawQuery: String,
+        forcedMode: SearchMode = .all,
+        snapshot: SearchSnapshot? = nil
+    ) -> (mode: SearchMode, items: [SearchItem]) {
+        let snap = snapshot ?? makeSnapshot()
         let rawTrimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 显式强制模式（例如快捷键 ⌥⌘V 进入剪贴板历史）
         if forcedMode == .clipboard {
-            return (.clipboard, clipboardItems(query: rawTrimmed))
+            return (.clipboard, clipboardItems(query: rawTrimmed, snapshot: snap))
         }
         if forcedMode == .skills {
-            return (.skills, skillItems(query: Self.normalizedSkillsQuery(rawTrimmed), boost: 120))
+            return (.skills, skillItems(query: Self.normalizedSkillsQuery(rawTrimmed), boost: 120, snapshot: snap))
         }
 
         // ! 前缀：绕过关键字模式，强制走综合检索（避免 code / sk / def 等前缀冲突）
@@ -114,7 +171,7 @@ public final class SearchCoordinator {
         if !forceFuzzy {
             // 空查询展示高价值首页：置顶/常用 Skills + 常用应用 + 快捷入口
             if trimmed.isEmpty {
-                return (.all, homeItems())
+                return (.all, homeItems(snapshot: snap))
             }
 
             // 前缀命令路由
@@ -132,33 +189,33 @@ public final class SearchCoordinator {
                 return (.shell, [item])
             }
 
-            if trimmed.hasPrefix("/") {
+            if trimmed.hasPrefix("/") && !Self.isFileBrowseQuery(trimmed) {
                 let content = String(trimmed.dropFirst())
                 let parts = content.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
                 let nameQuery = parts.first.map(String.init) ?? ""
                 let arg = parts.count > 1 ? String(parts[1]) : ""
-                return (.skills, skillItems(query: nameQuery, initialArg: arg, boost: 140))
+                return (.skills, skillItems(query: nameQuery, initialArg: arg, boost: 140, snapshot: snap))
             }
 
             let lower = trimmed.lowercased()
             if lower == "sk" || lower.hasPrefix("sk ") {
                 let q = lower == "sk" ? "" : String(trimmed.dropFirst(3))
-                return (.skills, skillItems(query: q, boost: 140))
+                return (.skills, skillItems(query: q, boost: 140, snapshot: snap))
             }
 
             if lower == "cb" || lower.hasPrefix("cb ") {
                 let q = lower == "cb" ? "" : String(trimmed.dropFirst(3))
-                return (.clipboard, clipboardItems(query: q))
+                return (.clipboard, clipboardItems(query: q, snapshot: snap))
             }
 
             if lower == "sn" || lower.hasPrefix("sn ") {
                 let q = lower == "sn" ? "" : String(trimmed.dropFirst(3))
-                return (.snippets, snippetItems(query: q))
+                return (.snippets, snippetItems(query: q, snapshot: snap))
             }
 
             if lower == "code" || lower.hasPrefix("code ") {
                 let q = lower == "code" ? "" : String(trimmed.dropFirst(5))
-                return (.projects, projectItems(query: q))
+                return (.projects, projectItems(query: q, snapshot: snap))
             }
 
             if lower == "kill" || lower.hasPrefix("kill ") {
@@ -194,7 +251,7 @@ public final class SearchCoordinator {
                 ])
             }
 
-            if trimmed.hasPrefix("~/") || trimmed.hasPrefix("/") || trimmed == "~" {
+            if trimmed.hasPrefix("~/") || trimmed == "~" || Self.isFileBrowseQuery(trimmed) {
                 let entries = FileSearchService.browse(path: trimmed)
                 return (.files, entries.map(makeFileItem))
             }
@@ -218,7 +275,7 @@ public final class SearchCoordinator {
                 return (.files, entries.map(makeFileItem))
             }
         } else if trimmed.isEmpty {
-            return (.all, homeItems())
+            return (.all, homeItems(snapshot: snap))
         }
 
         // 综合融合检索
@@ -257,7 +314,7 @@ public final class SearchCoordinator {
             let kw = String(trimmed[..<spaceIdx]).lowercased()
             let rest = String(trimmed[trimmed.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
             if !rest.isEmpty {
-                for engine in store.webEngines where engine.isEnabled && engine.keyword.lowercased() == kw {
+                for engine in snap.webEngines where engine.isEnabled && engine.keyword.lowercased() == kw {
                     let url = WebSearchService.buildURL(engine: engine, query: rest)
                     results.append(SearchItem(
                         id: "webkw:\(engine.id)",
@@ -274,7 +331,7 @@ public final class SearchCoordinator {
         }
 
         // 4. 工作流关键字匹配
-        for wf in store.workflows where wf.isEnabled {
+        for wf in snap.workflows where wf.isEnabled {
             let kw = wf.keyword.lowercased()
             if lower == kw || lower.hasPrefix(kw + " ") {
                 let arg = lower == kw ? "" : String(trimmed.dropFirst(wf.keyword.count + 1))
@@ -284,7 +341,7 @@ public final class SearchCoordinator {
                     subtitle: wf.description.isEmpty ? "工作流 · \(wf.keyword)" : wf.description,
                     category: .workflow,
                     badge: wf.isScriptFilter ? "Script Filter" : "Workflow",
-                    score: 210 + store.usageBoost(for: "wf:\(wf.id)"),
+                    score: 210 + snap.usageBoost(for: "wf:\(wf.id)"),
                     payload: .workflow(wf, arg: arg)
                 ))
             } else if let s = FuzzyMatcher.score(query: trimmed, target: wf.name, aliases: [wf.keyword, wf.description]) {
@@ -294,19 +351,19 @@ public final class SearchCoordinator {
                     subtitle: wf.description,
                     category: .workflow,
                     badge: wf.keyword,
-                    score: s + store.usageBoost(for: "wf:\(wf.id)"),
+                    score: s + snap.usageBoost(for: "wf:\(wf.id)"),
                     payload: .workflow(wf, arg: "")
                 ))
             }
         }
 
         // 5. Skills（高优先级超越 Alfred！）
-        results.append(contentsOf: skillItems(query: trimmed, boost: 18))
+        results.append(contentsOf: skillItems(query: trimmed, boost: 18, snapshot: snap))
 
         // 6. 本机应用（支持中文拼音全拼/首字母）
-        for app in appScanner.apps {
+        for app in snap.apps {
             if let s = FuzzyMatcher.score(query: trimmed, target: app.localizedName, aliases: app.aliases) {
-                let boost = store.usageBoost(for: "app:\(app.bundleId.isEmpty ? app.path : app.bundleId)")
+                let boost = snap.usageBoost(for: "app:\(app.bundleId.isEmpty ? app.path : app.bundleId)")
                 results.append(SearchItem(
                     id: "app:\(app.path)",
                     title: app.localizedName,
@@ -330,15 +387,15 @@ public final class SearchCoordinator {
                     category: .command,
                     badge: cmd.requiresConfirm ? "需确认" : "系统",
                     symbolName: cmd.symbolName,
-                    score: s + store.usageBoost(for: "cmd:\(cmd.id)") + 4,
+                    score: s + snap.usageBoost(for: "cmd:\(cmd.id)") + 4,
                     payload: .command(commandId: cmd.id, requiresConfirm: cmd.requiresConfirm)
                 ))
             }
         }
 
         // 8. Snippets 片段
-        let clipTop = clipboardManager.currentText()
-        for sn in store.snippets {
+        let clipTop = snap.clipboardText
+        for sn in snap.snippets {
             if let s = FuzzyMatcher.score(query: trimmed, target: sn.title, aliases: [sn.keyword, sn.category]) {
                 let expanded = WebSearchService.expandSnippet(sn.content, clipboardText: clipTop)
                 results.append(SearchItem(
@@ -358,7 +415,7 @@ public final class SearchCoordinator {
         var finalItems = Array(results.prefix(24))
 
         // 9. 默认网页搜索兜底（放末尾，不抢占本地精准结果）
-        if let firstEngine = store.webEngines.first(where: { $0.isEnabled }) {
+        if let firstEngine = snap.webEngines.first(where: { $0.isEnabled }) {
             let url = WebSearchService.buildURL(engine: firstEngine, query: trimmed)
             finalItems.append(SearchItem(
                 id: "webfallback:\(trimmed)",
@@ -375,15 +432,15 @@ public final class SearchCoordinator {
         return (.all, finalItems)
     }
 
-    private func homeItems() -> [SearchItem] {
+    private func homeItems(snapshot snap: SearchSnapshot) -> [SearchItem] {
         var items: [SearchItem] = []
 
         // 优先置顶与带脚本的 Skills
-        let pinned = skillScanner.skills.filter { store.pinnedSkillPaths.contains($0.path) }
-        let scripted = skillScanner.skills.filter { $0.hasScripts && !store.pinnedSkillPaths.contains($0.path) }
+        let pinned = snap.skills.filter { snap.pinnedSkillPaths.contains($0.path) }
+        let scripted = snap.skills.filter { $0.hasScripts && !snap.pinnedSkillPaths.contains($0.path) }
         let featuredSkills = (pinned + scripted).prefix(5)
         for skill in featuredSkills {
-            let isPinned = store.pinnedSkillPaths.contains(skill.path)
+            let isPinned = snap.pinnedSkillPaths.contains(skill.path)
             items.append(makeSkillItem(
                 skill: skill,
                 initialArg: "",
@@ -393,9 +450,9 @@ public final class SearchCoordinator {
         }
 
         // 按使用频次排序的常用应用
-        let frequentApps = appScanner.apps.compactMap { app -> (app: IndexedApp, count: Int)? in
+        let frequentApps = snap.apps.compactMap { app -> (app: IndexedApp, count: Int)? in
             let key = "app:\(app.bundleId.isEmpty ? app.path : app.bundleId)"
-            let count = store.usageCounts[key, default: 0]
+            let count = snap.usageCounts[key, default: 0]
             return count > 0 ? (app, count) : nil
         }.sorted { $0.count > $1.count }.prefix(4)
 
@@ -416,7 +473,7 @@ public final class SearchCoordinator {
         // 快捷入口与模式提示
         items.append(SearchItem(
             id: "shortcut:skills",
-            title: "浏览全部 Skills（\(skillScanner.skills.count) 个）",
+            title: "浏览全部 Skills（\(snap.skills.count) 个）",
             subtitle: "输入 / 或 sk 快速直达并运行本机 AI Skill",
             category: .skill,
             badge: "sk /",
@@ -425,8 +482,8 @@ public final class SearchCoordinator {
         ))
         items.append(SearchItem(
             id: "shortcut:clipboard",
-            title: "剪贴板历史（\(clipboardManager.entries.count) 条）",
-            subtitle: "输入 cb 或按 \(store.settings.clipboardHotKey.displayText) 随时检索历史复制内容",
+            title: "剪贴板历史（\(snap.clipboardEntries.count) 条）",
+            subtitle: "输入 cb 或按 \(snap.settings.clipboardHotKey.displayText) 随时检索历史复制内容",
             category: .clipboard,
             badge: "cb",
             score: 85,
@@ -434,7 +491,7 @@ public final class SearchCoordinator {
         ))
         items.append(SearchItem(
             id: "shortcut:snippets",
-            title: "文本片段 Snippets（\(store.snippets.count) 条）",
+            title: "文本片段 Snippets（\(snap.snippets.count) 条）",
             subtitle: "输入 sn 展开日期、UUID、时间戳与自定义模板",
             category: .snippet,
             badge: "sn",
@@ -453,7 +510,7 @@ public final class SearchCoordinator {
         items.append(SearchItem(
             id: "shortcut:files",
             title: "浏览目录与文件",
-            subtitle: "输入 ~/ 或 / 浏览路径，find 关键词调用 Spotlight 搜索",
+            subtitle: "输入 ~/ 或 /Applications 浏览路径，find 关键词调用 Spotlight 搜索",
             category: .file,
             badge: "~/",
             score: 76,
@@ -481,12 +538,17 @@ public final class SearchCoordinator {
         return items
     }
 
-    private func skillItems(query: String, initialArg: String = "", boost: Double) -> [SearchItem] {
+    private func skillItems(
+        query: String,
+        initialArg: String = "",
+        boost: Double,
+        snapshot snap: SearchSnapshot
+    ) -> [SearchItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var items: [SearchItem] = []
-        for skill in skillScanner.skills {
-            let isPinned = store.pinnedSkillPaths.contains(skill.path)
-            let usage = store.usageBoost(for: "skill:\(skill.name)")
+        for skill in snap.skills {
+            let isPinned = snap.pinnedSkillPaths.contains(skill.path)
+            let usage = snap.usageBoost(for: "skill:\(skill.name)")
             if q.isEmpty {
                 let s = (isPinned ? 60.0 : 0.0) + (skill.hasScripts ? 20.0 : 0.0) + usage + boost
                 items.append(makeSkillItem(
@@ -522,13 +584,13 @@ public final class SearchCoordinator {
         )
     }
 
-    private func clipboardItems(query: String) -> [SearchItem] {
+    private func clipboardItems(query: String, snapshot snap: SearchSnapshot) -> [SearchItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let df = RelativeDateTimeFormatter()
         df.locale = Locale(identifier: "zh_CN")
         df.unitsStyle = .short
 
-        return clipboardManager.entries.compactMap { entry -> SearchItem? in
+        return snap.clipboardEntries.compactMap { entry -> SearchItem? in
             if !q.isEmpty && !entry.content.lowercased().contains(q) && !entry.sourceApp.lowercased().contains(q) {
                 return nil
             }
@@ -572,10 +634,10 @@ public final class SearchCoordinator {
         }.prefix(50).map { $0 }
     }
 
-    private func snippetItems(query: String) -> [SearchItem] {
+    private func snippetItems(query: String, snapshot snap: SearchSnapshot) -> [SearchItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clipTop = clipboardManager.currentText()
-        return store.snippets.compactMap { sn -> SearchItem? in
+        let clipTop = snap.clipboardText
+        return snap.snippets.compactMap { sn -> SearchItem? in
             let score: Double
             if q.isEmpty {
                 score = 100
@@ -611,14 +673,14 @@ public final class SearchCoordinator {
         )
     }
 
-    private func projectItems(query: String) -> [SearchItem] {
+    private func projectItems(query: String, snapshot snap: SearchSnapshot) -> [SearchItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let editorApp = store.settings.projectEditorApp
-        let editorName = ((editorApp as NSString).lastPathComponent as NSString).deletingPathExtension
+        let editorApp = snap.settings.projectEditorApp
+        let editorName = editorApp.isEmpty ? "默认应用" : ((editorApp as NSString).lastPathComponent as NSString).deletingPathExtension
         let fm = FileManager.default
         var items: [SearchItem] = []
 
-        if q.isEmpty && fm.fileExists(atPath: editorApp) {
+        if q.isEmpty && !editorApp.isEmpty && fm.fileExists(atPath: editorApp) {
             items.append(SearchItem(
                 id: "proj:app:\(editorApp)",
                 title: "打开 \(editorName)",
@@ -631,7 +693,7 @@ public final class SearchCoordinator {
             ))
         }
 
-        for rawDir in store.settings.projectDirectories {
+        for rawDir in snap.settings.projectDirectories {
             let dir = (rawDir as NSString).expandingTildeInPath
             guard let children = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for name in children where !name.hasPrefix(".") {
@@ -641,9 +703,9 @@ public final class SearchCoordinator {
 
                 let score: Double
                 if q.isEmpty {
-                    score = 100 + store.usageBoost(for: "proj:\(full)")
+                    score = 100 + snap.usageBoost(for: "proj:\(full)")
                 } else if let s = FuzzyMatcher.score(query: q, target: name) {
-                    score = s + store.usageBoost(for: "proj:\(full)")
+                    score = s + snap.usageBoost(for: "proj:\(full)")
                 } else {
                     continue
                 }
@@ -676,16 +738,24 @@ public final class SearchCoordinator {
 
         var parsed = decode(trimmed)
         if parsed == nil {
-            var index = trimmed.startIndex
-            while index < trimmed.endIndex {
-                let ch = trimmed[index]
+            // 前有日志噪音时只在边界处尝试少量候选，并限制扫描长度避免主线程 O(n²)
+            let scanText = trimmed.count > 512_000 ? String(trimmed.prefix(512_000)) : trimmed
+            var index = scanText.startIndex
+            var attempts = 0
+            while index < scanText.endIndex && attempts < 32 {
+                let ch = scanText[index]
                 if ch == "{" || ch == "[" {
-                    if let end = matchingBracketEnd(in: trimmed, from: index) {
-                        parsed = decode(String(trimmed[index...end]))
-                        if parsed != nil { break }
+                    let atBoundary = index == scanText.startIndex || scanText[scanText.index(before: index)].isWhitespace
+                    if atBoundary {
+                        attempts += 1
+                        if let end = matchingBracketEnd(in: scanText, from: index),
+                           let obj = decode(String(scanText[index...end])) {
+                            parsed = obj
+                            break
+                        }
                     }
                 }
-                index = trimmed.index(after: index)
+                index = scanText.index(after: index)
             }
         }
         guard let obj = parsed else { return nil }
@@ -731,13 +801,12 @@ public final class SearchCoordinator {
             }
             var iconPath: String?
             if let rawIcon = (dict["icon"] as? [String: Any])?["path"] as? String, !rawIcon.isEmpty {
-                let expanded = (rawIcon as NSString).expandingTildeInPath
-                if expanded.hasPrefix("/") {
-                    iconPath = expanded
-                } else if !workflow.sourcePath.isEmpty {
-                    iconPath = (workflow.sourcePath as NSString).appendingPathComponent(expanded)
+                if !workflow.sourcePath.isEmpty {
+                    // 图标必须落在工作流真实目录内，防止符号链接或相对路径越界
+                    iconPath = WorkflowImporter.resolveSafePath(rawIcon, within: workflow.sourcePath)
                 } else {
-                    iconPath = expanded
+                    let expanded = (rawIcon as NSString).expandingTildeInPath
+                    iconPath = expanded.hasPrefix("/") ? expanded : nil
                 }
             }
             if arg.hasPrefix("~"),

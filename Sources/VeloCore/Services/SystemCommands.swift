@@ -23,7 +23,7 @@ public struct ProcessEntry: Identifiable {
 /// macOS 系统命令与进程管理
 public enum SystemCommands {
     public static let all: [SystemCommandDef] = [
-        SystemCommandDef(id: "lock", title: "锁定屏幕", subtitle: "立即锁屏（Lock Screen）", keywords: ["lock", "suoping", "锁屏", "锁定"], symbolName: "lock.fill", requiresConfirm: false),
+        SystemCommandDef(id: "lock", title: "锁定屏幕", subtitle: "立即锁定屏幕（⌃⌘Q / 休眠显示）", keywords: ["lock", "suoping", "锁屏", "锁定"], symbolName: "lock.fill", requiresConfirm: false),
         SystemCommandDef(id: "sleep", title: "进入睡眠", subtitle: "让 Mac 进入睡眠状态", keywords: ["sleep", "shuimian", "睡眠", "休眠"], symbolName: "moon.fill", requiresConfirm: false),
         SystemCommandDef(id: "darkmode", title: "切换深浅色模式", subtitle: "Toggle Dark / Light Mode", keywords: ["dark", "light", "theme", "appearance", "shense", "深色", "暗黑", "外观"], symbolName: "circle.lefthalf.filled", requiresConfirm: false),
         SystemCommandDef(id: "trash", title: "清空废纸篓", subtitle: "Empty Trash（不可恢复）", keywords: ["empty trash", "trash", "feizhilou", "清空", "废纸篓", "垃圾桶"], symbolName: "trash.fill", requiresConfirm: true),
@@ -42,8 +42,23 @@ public enum SystemCommands {
     public static func execute(commandId: String, onOpenSettings: () -> Void, onMessage: @escaping (String) -> Void) {
         switch commandId {
         case "lock":
-            runShell("pmset displaysleepnow") { code in
-                if code != 0 { onMessage("锁屏失败，请检查系统权限") }
+            // 优先使用 CGEvent 触发系统 ⌃⌘Q 锁屏，未授辅助功能时退回熄屏命令
+            if ClipboardManager.isAccessibilityTrusted {
+                let src = CGEventSource(stateID: .hidSystemState)
+                let down = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: true)
+                down?.flags = [.maskControl, .maskCommand]
+                let up = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: false)
+                up?.flags = [.maskControl, .maskCommand]
+                down?.post(tap: .cghidEventTap)
+                up?.post(tap: .cghidEventTap)
+            } else {
+                runDirect("/usr/bin/pmset", arguments: ["displaysleepnow"]) { code in
+                    if code != 0 {
+                        onMessage("锁屏失败，请检查系统权限")
+                    } else {
+                        onMessage("已关闭显示器（授权辅助功能可触发立即锁屏）")
+                    }
+                }
             }
         case "sleep":
             runAppleScript("tell application \"System Events\" to sleep") { ok in
@@ -63,18 +78,18 @@ public enum SystemCommands {
             }
         case "screenshot":
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                runShell("/usr/sbin/screencapture -i -c")
+                runDirect("/usr/sbin/screencapture", arguments: ["-i", "-c"])
             }
         case "hideall":
             runAppleScript("tell application \"System Events\" to set visible of every process whose visible is true and frontmost is false to false") { ok in
                 if !ok { onMessage("隐藏应用失败，请检查自动化权限") }
             }
         case "restart_finder":
-            runShell("/usr/bin/killall Finder") { code in
+            runDirect("/usr/bin/killall", arguments: ["Finder"]) { code in
                 onMessage(code == 0 ? "已重启 Finder" : "重启 Finder 失败")
             }
         case "restart_dock":
-            runShell("/usr/bin/killall Dock") { code in
+            runDirect("/usr/bin/killall", arguments: ["Dock"]) { code in
                 onMessage(code == 0 ? "已重启 Dock" : "重启 Dock 失败")
             }
         case "ip":
@@ -109,20 +124,32 @@ public enum SystemCommands {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
         proc.arguments = ["-ax", "-o", "pid=,%cpu=,%mem=,comm="]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        try? proc.run()
+
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+
+        let timeoutItem = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: timeoutItem)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
+        timeoutItem.cancel()
 
+        let output = String(decoding: data, as: UTF8.self)
         let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let currentPID = ProcessInfo.processInfo.processIdentifier
         var entries: [ProcessEntry] = []
         for line in output.split(separator: "\n") {
             let parts = line.trimmingCharacters(in: .whitespaces).split(maxSplits: 3, whereSeparator: { $0.isWhitespace })
-            guard parts.count == 4, let pid = Int32(parts[0]), pid != currentPID else { continue }
+            guard parts.count == 4, let pid = Int32(parts[0]), pid > 1, pid != currentPID else { continue }
             let path = String(parts[3])
             let name = (path as NSString).lastPathComponent
             if !q.isEmpty && !name.lowercased().contains(q) && !path.lowercased().contains(q) {
@@ -133,9 +160,35 @@ public enum SystemCommands {
         return entries.sorted { (Double($0.cpu) ?? 0) > (Double($1.cpu) ?? 0) }.prefix(20).map { $0 }
     }
 
-    public static func killProcess(pid: Int32) -> Bool {
-        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return false }
+    public static func killProcess(pid: Int32, expectedName: String? = nil) -> Bool {
+        guard pid > 1, pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        if let expectedName, !expectedName.isEmpty {
+            guard let actualName = processName(for: pid),
+                  actualName == expectedName else {
+                return false
+            }
+        }
         return kill(pid, SIGTERM) == 0
+    }
+
+    private static func processName(for pid: Int32) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-p", "\(pid)", "-o", "comm="]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        return (raw as NSString).lastPathComponent
     }
 
     public static func localIPv4() -> String? {
@@ -179,22 +232,44 @@ public enum SystemCommands {
         return best?.ip
     }
 
+    private static let scriptQueue = DispatchQueue(label: "com.velo.applescript", qos: .userInitiated)
+
     private static func runAppleScript(_ script: String, completion: ((Bool) -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var error: NSDictionary?
-            let result = NSAppleScript(source: script)?.executeAndReturnError(&error)
-            let ok = result != nil && error == nil
+        scriptQueue.async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let timeoutItem = DispatchWorkItem {
+                if proc.isRunning { proc.terminate() }
+            }
+            let ok: Bool
+            do {
+                try proc.run()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeoutItem)
+                proc.waitUntilExit()
+                timeoutItem.cancel()
+                ok = proc.terminationStatus == 0
+            } catch {
+                timeoutItem.cancel()
+                ok = false
+            }
             DispatchQueue.main.async {
                 completion?(ok)
             }
         }
     }
 
-    private static func runShell(_ cmd: String, completion: ((Int32) -> Void)? = nil) {
+    private static func runDirect(_ executablePath: String, arguments: [String], completion: ((Int32) -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async {
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            proc.arguments = ["-lc", cmd]
+            proc.executableURL = URL(fileURLWithPath: executablePath)
+            proc.arguments = arguments
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
             let code: Int32
             do {
                 try proc.run()

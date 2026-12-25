@@ -8,6 +8,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var keyMonitor: Any?
     private var indexRefreshTimer: Timer?
+    private var isHidingPanel = false
 
     public let state = LauncherState()
     public let hotKeyManager = HotKeyManager()
@@ -33,6 +34,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         indexRefreshTimer?.invalidate()
         indexRefreshTimer = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        hotKeyManager.unregisterAll()
         state.shutdown()
     }
 
@@ -90,7 +96,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyManager.onClipboardHotKey = { [weak self] in
             self?.togglePanel(mode: .clipboard)
         }
-        _ = hotKeyManager.register(main: state.store.settings.mainHotKey, clipboard: state.store.settings.clipboardHotKey)
+        if let error = hotKeyManager.register(
+            main: state.store.settings.mainHotKey,
+            clipboard: state.store.settings.clipboardHotKey
+        ) {
+            // 注册失败不静默丢弃，启动后显式提示用户
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                ToastHUD.shared.show("全局热键注册失败：\(error)", duration: 4)
+            }
+        }
     }
 
     private func setupKeyMonitor() {
@@ -117,15 +131,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.state.handleEscape()
                     return nil
                 }
-                if flags == .command && event.keyCode == 8 {
-                    return event
+                if flags == .command && event.keyCode == 43 { // ⌘,
+                    self.openSettings()
+                    return nil
                 }
-                return nil
+                if flags == .command && event.keyCode == 12 { // ⌘Q
+                    NSApp.terminate(nil)
+                    return nil
+                }
+                // 允许系统与文本编辑快捷键（⌘C/⌘A 等）透传
+                return flags.contains(.command) ? event : nil
             }
 
             let searchFocused = self.state.searchFieldFocused
             let searchContext = menuOverlay || (searchFocused && !hasTextSelection && !detailTextContext)
             let enterContext = menuOverlay || (searchFocused && !detailTextContext)
+
+            // 右侧参数框/详情获得焦点时：Esc 先回到搜索框，避免误清搜索或关面板
+            if !searchContext && !menuOverlay {
+                if event.keyCode == 53 {
+                    if searchFocused {
+                        self.state.handleEscape()
+                    } else {
+                        self.state.onFocusSearch?()
+                    }
+                    return nil
+                }
+                return event
+            }
 
             if self.state.pendingConfirmItem != nil {
                 switch event.keyCode {
@@ -154,6 +187,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.state.moveSelection(delta: -1)
                 return nil
             case 53: // Esc
+                if !searchContext && !menuOverlay { return event }
                 self.state.handleEscape()
                 return nil
             case 36 where flags.isEmpty, 76 where flags.isEmpty: // ⏎
@@ -175,6 +209,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.state.handleTab()
                 return nil
             case 40 where flags == .command: // ⌘K
+                guard searchContext || menuOverlay else { return event }
                 if self.state.pendingConfirmItem == nil && !self.state.showOutputDrawer {
                     self.state.toggleActionMenu()
                 }
@@ -239,8 +274,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.refreshIndexesIfNeeded()
         state.prepareForShow(mode: mode)
+        panel.syncContentSize(showRightPane: state.store.settings.showPreviewPane || state.showOutputDrawer)
         panel.positionOnActiveScreen()
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.unhide(nil)
+        NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
         state.onFocusSearch?()
     }
@@ -250,9 +287,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hidePanel(restorePrevious: Bool) {
+        // 防止 orderOut 触发 resignKey 重入
+        guard !isHidingPanel else { return }
+        isHidingPanel = true
+        defer { isHidingPanel = false }
         state.prepareForHide()
         panel?.orderOut(nil)
-        NSApp.deactivate()
+        if let window = settingsWindow, window.isVisible {
+            // 设置窗口仍打开时保持应用活跃
+        } else {
+            NSApp.hide(nil)
+        }
         if restorePrevious,
            let target = state.pasteTargetApplication,
            !target.isTerminated,
@@ -266,7 +311,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func openSettings() {
         hidePanel()
         if let window = settingsWindow {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.unhide(nil)
+            NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
         }
@@ -291,7 +337,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         window.center()
         window.isReleasedWhenClosed = false
         settingsWindow = window
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.unhide(nil)
+        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
     }
 

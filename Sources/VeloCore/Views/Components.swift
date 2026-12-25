@@ -13,6 +13,10 @@ public struct ThemePalette {
     public let textPrimary: Color
     public let textSecondary: Color
     public let textTertiary: Color
+    /// 主按钮在 accent 底色上的高对比前景色
+    public let accentText: Color
+    /// 关闭透明效果时的不透明背景
+    public let opaqueBackground: Color
     public let border: Color
     public let terminalBG: Color
     public let terminalText: Color
@@ -29,9 +33,11 @@ public struct ThemePalette {
                 accent: Color(red: 0.38, green: 0.65, blue: 1.0),
                 accentSoft: Color(red: 0.38, green: 0.65, blue: 1.0).opacity(0.18),
                 textPrimary: Color.white.opacity(0.95),
-                textSecondary: Color.white.opacity(0.66),
-                textTertiary: Color.white.opacity(0.42),
-                border: Color.white.opacity(0.14),
+                textSecondary: Color.white.opacity(0.72),
+                textTertiary: Color.white.opacity(0.56),
+                accentText: Color.white,
+                opaqueBackground: Color(red: 0.08, green: 0.09, blue: 0.12),
+                border: Color.white.opacity(0.16),
                 terminalBG: Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.88),
                 terminalText: Color(red: 0.85, green: 0.91, blue: 0.98)
             )
@@ -44,10 +50,12 @@ public struct ThemePalette {
                 surfaceElevated: Color.black.opacity(0.07),
                 accent: Color(red: 0.10, green: 0.45, blue: 0.95),
                 accentSoft: Color(red: 0.10, green: 0.45, blue: 0.95).opacity(0.14),
-                textPrimary: Color.black.opacity(0.88),
-                textSecondary: Color.black.opacity(0.58),
-                textTertiary: Color.black.opacity(0.38),
-                border: Color.black.opacity(0.10),
+                textPrimary: Color.black.opacity(0.90),
+                textSecondary: Color.black.opacity(0.70),
+                textTertiary: Color.black.opacity(0.56),
+                accentText: Color.white,
+                opaqueBackground: Color(red: 0.96, green: 0.97, blue: 0.99),
+                border: Color.black.opacity(0.14),
                 terminalBG: Color(red: 0.11, green: 0.13, blue: 0.16),
                 terminalText: Color(red: 0.88, green: 0.94, blue: 0.98)
             )
@@ -60,10 +68,12 @@ public struct ThemePalette {
                 surfaceElevated: Color(red: 0.15, green: 0.90, blue: 0.48).opacity(0.12),
                 accent: Color(red: 0.22, green: 0.94, blue: 0.56),
                 accentSoft: Color(red: 0.22, green: 0.94, blue: 0.56).opacity(0.18),
-                textPrimary: Color(red: 0.86, green: 1.0, blue: 0.91),
-                textSecondary: Color(red: 0.55, green: 0.82, blue: 0.65),
-                textTertiary: Color(red: 0.35, green: 0.60, blue: 0.45),
-                border: Color(red: 0.22, green: 0.94, blue: 0.56).opacity(0.22),
+                textPrimary: Color(red: 0.88, green: 1.0, blue: 0.92),
+                textSecondary: Color(red: 0.62, green: 0.86, blue: 0.70),
+                textTertiary: Color(red: 0.48, green: 0.72, blue: 0.56),
+                accentText: Color(red: 0.02, green: 0.10, blue: 0.05),
+                opaqueBackground: Color(red: 0.04, green: 0.07, blue: 0.05),
+                border: Color(red: 0.22, green: 0.94, blue: 0.56).opacity(0.26),
                 terminalBG: Color(red: 0.02, green: 0.04, blue: 0.03).opacity(0.92),
                 terminalText: Color(red: 0.32, green: 0.98, blue: 0.62)
             )
@@ -77,9 +87,11 @@ public struct ThemePalette {
                 accent: Color(red: 0.20, green: 0.84, blue: 0.72),
                 accentSoft: Color(red: 0.20, green: 0.84, blue: 0.72).opacity(0.20),
                 textPrimary: Color.white.opacity(0.95),
-                textSecondary: Color.white.opacity(0.68),
-                textTertiary: Color.white.opacity(0.45),
-                border: Color(red: 0.20, green: 0.84, blue: 0.72).opacity(0.22),
+                textSecondary: Color.white.opacity(0.74),
+                textTertiary: Color.white.opacity(0.58),
+                accentText: Color(red: 0.02, green: 0.10, blue: 0.08),
+                opaqueBackground: Color(red: 0.05, green: 0.11, blue: 0.12),
+                border: Color(red: 0.20, green: 0.84, blue: 0.72).opacity(0.26),
                 terminalBG: Color(red: 0.03, green: 0.07, blue: 0.08).opacity(0.90),
                 terminalText: Color(red: 0.76, green: 0.98, blue: 0.93)
             )

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// 启动器主题风格
 public enum ThemeStyle: String, Codable, CaseIterable, Identifiable {
@@ -351,7 +352,7 @@ public struct WorkflowItem: Codable, Identifiable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let decodedID = try c.decodeIfPresent(UUID.self, forKey: .id)
         self.bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId) ?? ""
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         self.keyword = try c.decodeIfPresent(String.self, forKey: .keyword) ?? ""
@@ -364,6 +365,19 @@ public struct WorkflowItem: Codable, Identifiable, Equatable {
         self.actionScript = try c.decodeIfPresent(String.self, forKey: .actionScript)
         self.variables = try c.decodeIfPresent([String: String].self, forKey: .variables)
         self.version = try c.decodeIfPresent(String.self, forKey: .version)
+        self.id = decodedID ?? Self.stableUUID(for: [bundleId, keyword, name, sourcePath].joined(separator: "|"))
+    }
+
+    /// 缺失 id 的旧数据用内容哈希生成稳定 UUID，避免每次重启丢失使用统计
+    private static func stableUUID(for seed: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
+        let bytes: [UInt8] = [
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], (digest[6] & 0x0F) | 0x40, digest[7],
+            (digest[8] & 0x3F) | 0x80, digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        ]
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 }
 
@@ -410,7 +424,7 @@ public struct AppSettings: Codable, Equatable {
         launchAtLogin: Bool = false,
         showPreviewPane: Bool = true,
         projectDirectories: [String] = AppSettings.defaultProjectDirectories,
-        projectEditorApp: String = "/Applications/CodeBuddy CN.app"
+        projectEditorApp: String = AppSettings.defaultProjectEditorApp
     ) {
         self.mainHotKey = mainHotKey
         self.clipboardHotKey = clipboardHotKey
@@ -441,14 +455,26 @@ public struct AppSettings: Codable, Equatable {
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.showPreviewPane = try c.decodeIfPresent(Bool.self, forKey: .showPreviewPane) ?? true
         self.projectDirectories = try c.decodeIfPresent([String].self, forKey: .projectDirectories) ?? AppSettings.defaultProjectDirectories
-        self.projectEditorApp = try c.decodeIfPresent(String.self, forKey: .projectEditorApp) ?? "/Applications/CodeBuddy CN.app"
+        self.projectEditorApp = try c.decodeIfPresent(String.self, forKey: .projectEditorApp) ?? AppSettings.defaultProjectEditorApp
     }
 
     public static var defaultProjectDirectories: [String] {
         [
-            "~/Documents/xfw",
-            "~/Documents/owner"
+            "~/Developer",
+            "~/Projects"
         ]
+    }
+
+    /// 自动探测本机常见编辑器，未安装时返回空（使用系统默认应用打开）
+    public static var defaultProjectEditorApp: String {
+        let candidates = [
+            "/Applications/Visual Studio Code.app",
+            "/Applications/Cursor.app",
+            "/Applications/Zed.app",
+            "/Applications/Sublime Text.app",
+            "/Applications/Xcode.app"
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0) } ?? ""
     }
 
     public static var defaultSkillDirectories: [String] {

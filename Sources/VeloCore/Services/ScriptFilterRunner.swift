@@ -4,6 +4,7 @@ import Foundation
 public final class ScriptFilterRunner {
     private var process: Process?
     private var runID = UUID()
+    private var cancelWorkItems: [DispatchWorkItem] = []
     private let lock = NSLock()
 
     public init() {}
@@ -13,17 +14,12 @@ public final class ScriptFilterRunner {
         let proc = process
         process = nil
         runID = UUID()
+        let items = cancelWorkItems
+        cancelWorkItems.removeAll()
         lock.unlock()
-        if let proc, proc.isRunning {
-            let pid = proc.processIdentifier
-            DispatchQueue.global(qos: .utility).async {
-                SkillRunner.terminateProcessTree(pid: pid)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) {
-                    if kill(pid, 0) == 0 {
-                        kill(pid, SIGKILL)
-                    }
-                }
-            }
+        items.forEach { $0.cancel() }
+        if let proc {
+            terminateSafely(proc)
         }
     }
 
@@ -49,6 +45,7 @@ public final class ScriptFilterRunner {
         } else {
             proc.arguments = ["-c", command, "velo"] + positionalArgs
         }
+        proc.standardInput = FileHandle.nullDevice
         if let workingDirectory, FileManager.default.fileExists(atPath: workingDirectory) {
             proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
         } else {
@@ -73,7 +70,7 @@ public final class ScriptFilterRunner {
             .joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
         env["TERM"] = "dumb"
-        for (key, value) in environment {
+        for (key, value) in SkillRunner.sanitizeWorkflowEnvironment(environment) {
             env[key] = value
         }
         proc.environment = env
@@ -84,58 +81,114 @@ public final class ScriptFilterRunner {
         proc.standardError = errPipe
         let stdoutBox = LockedTextBuffer()
         let stderrBox = LockedTextBuffer()
+        let eofGroup = DispatchGroup()
+
+        eofGroup.enter()
         outPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if !data.isEmpty { stdoutBox.append(data) }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                eofGroup.leave()
+            } else {
+                stdoutBox.append(data)
+            }
         }
+        eofGroup.enter()
         errPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if !data.isEmpty { stderrBox.append(data) }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                eofGroup.leave()
+            } else {
+                stderrBox.append(data)
+            }
         }
 
-        lock.lock()
-        process = proc
-        lock.unlock()
-
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return
+            }
+            self.lock.lock()
+            guard self.runID == id else {
+                self.lock.unlock()
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return
+            }
+            self.process = proc
+            self.lock.unlock()
+
             do {
                 try proc.run()
             } catch {
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 DispatchQueue.main.async {
-                    guard let self, self.isCurrent(id) else { return }
+                    guard self.isCurrent(id) else { return }
                     self.clearCurrent(id)
                     completion(-1, "", error.localizedDescription)
                 }
                 return
             }
 
-            let timeoutItem = DispatchWorkItem {
-                guard proc.isRunning else { return }
+            let stateLock = NSLock()
+            var hasExited = false
+            let killItem = DispatchWorkItem {
+                stateLock.lock()
+                let alive = !hasExited && proc.isRunning
+                stateLock.unlock()
+                guard alive else { return }
                 let pid = proc.processIdentifier
-                SkillRunner.terminateProcessTree(pid: pid)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-                    if proc.isRunning {
-                        kill(pid, SIGKILL)
-                    }
-                }
+                SkillRunner.terminateProcessTree(pid: pid, signal: SIGKILL)
             }
+            let timeoutItem = DispatchWorkItem {
+                stateLock.lock()
+                let alive = !hasExited && proc.isRunning
+                stateLock.unlock()
+                guard alive else { return }
+                SkillRunner.terminateProcessTree(pid: proc.processIdentifier, signal: SIGTERM)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8, execute: killItem)
+            }
+            self.lock.lock()
+            if self.runID == id {
+                self.cancelWorkItems.append(contentsOf: [timeoutItem, killItem])
+            }
+            self.lock.unlock()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
-            proc.waitUntilExit()
-            timeoutItem.cancel()
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) {
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let status = proc.terminationStatus
-                let stdout = stdoutBox.text()
-                let stderr = stderrBox.text()
-                DispatchQueue.main.async {
-                    guard let self, self.isCurrent(id) else { return }
-                    self.clearCurrent(id)
-                    completion(status, stdout, stderr)
-                }
+            proc.waitUntilExit()
+            stateLock.lock()
+            hasExited = true
+            stateLock.unlock()
+            timeoutItem.cancel()
+            killItem.cancel()
+
+            // 等待双管道收到 EOF（最多兜底 0.5s 防止继承 FD 的子进程挂住）
+            _ = eofGroup.wait(timeout: .now() + 0.5)
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+
+            let status = proc.terminationStatus
+            let stdout = stdoutBox.text()
+            let stderr = stderrBox.text()
+            DispatchQueue.main.async {
+                guard self.isCurrent(id) else { return }
+                self.clearCurrent(id)
+                completion(status, stdout, stderr)
+            }
+        }
+    }
+
+    private func terminateSafely(_ proc: Process) {
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        DispatchQueue.global(qos: .utility).async {
+            SkillRunner.terminateProcessTree(pid: pid, signal: SIGTERM)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) {
+                guard proc.isRunning else { return }
+                SkillRunner.terminateProcessTree(pid: pid, signal: SIGKILL)
             }
         }
     }
@@ -150,6 +203,7 @@ public final class ScriptFilterRunner {
         lock.lock()
         if runID == id {
             process = nil
+            cancelWorkItems.removeAll()
         }
         lock.unlock()
     }
@@ -158,14 +212,21 @@ public final class ScriptFilterRunner {
 private final class LockedTextBuffer {
     private let lock = NSLock()
     private var data = Data()
+    private let maxBytes = 2_000_000
+    private var truncated = false
 
     func append(_ chunk: Data) {
         lock.lock()
-        data.append(chunk)
-        if data.count > 2_000_000 {
-            data = Data(data.suffix(2_000_000))
+        defer { lock.unlock() }
+        guard !truncated else { return }
+        let remaining = maxBytes - data.count
+        if chunk.count <= remaining {
+            data.append(chunk)
+        } else {
+            // 保留输出头部，避免截断破坏 JSON 起始结构
+            data.append(chunk.prefix(max(0, remaining)))
+            truncated = true
         }
-        lock.unlock()
     }
 
     func text() -> String {

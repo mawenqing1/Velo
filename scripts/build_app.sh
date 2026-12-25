@@ -5,11 +5,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 echo "[1/4] 编译 Release 版本..."
-CACHE_DIR="${VELO_CACHE_DIR:-/tmp/velo-clang}"
-SPM_CACHE="${VELO_SPM_CACHE:-/tmp/velo-spm}"
+CACHE_DIR="${VELO_CACHE_DIR:-$ROOT/.build/swift-cache}"
+SPM_CACHE="${VELO_SPM_CACHE:-$ROOT/.build/spm-cache}"
 mkdir -p "$CACHE_DIR" "$SPM_CACHE"
+BUILD_ARGS=(--disable-sandbox --cache-path "$SPM_CACHE" -Xswiftc -module-cache-path -Xswiftc "$CACHE_DIR")
+if [ "${VELO_UNIVERSAL:-0}" = "1" ]; then
+    BUILD_ARGS+=(--arch arm64 --arch x86_64)
+fi
 CLANG_MODULE_CACHE_PATH="$CACHE_DIR" SWIFT_MODULECACHE_PATH="$CACHE_DIR" \
-swift build -c release --disable-sandbox --cache-path "$SPM_CACHE" -Xswiftc -module-cache-path -Xswiftc "$CACHE_DIR"
+swift build -c release "${BUILD_ARGS[@]}"
 
 BIN="$ROOT/.build/release/Velo"
 APP="$ROOT/Velo.app"
@@ -54,6 +58,10 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Velo 需要控制 System Events 与 Finder 来执行锁屏、睡眠、清空废纸篓、切换深色模式等系统命令。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Velo 的截图命令需要屏幕录制权限以捕获屏幕内容。</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -65,7 +73,19 @@ EOF
 echo "[3/4] 生成 AppIcon.icns..."
 CLANG_MODULE_CACHE_PATH="$CACHE_DIR" SWIFT_MODULECACHE_PATH="$CACHE_DIR" swift "$ROOT/scripts/make_icon.swift" "$RESOURCES/AppIcon.icns"
 
-echo "[4/4] 执行 Ad-hoc 签名（固定 designated requirement）..."
-codesign --force --deep --sign - --requirements '=designated => identifier "com.velo.launcher"' "$APP"
+IDENTITY="${CODESIGN_IDENTITY:--}"
+if [ "$IDENTITY" = "-" ]; then
+    echo "[4/4] 执行 Ad-hoc 签名（固定 designated requirement）..."
+    codesign --force --deep --sign - --requirements '=designated => identifier "com.velo.launcher"' "$APP"
+else
+    echo "[4/4] 使用 $IDENTITY 签名（Hardened Runtime）..."
+    codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        echo "[4/4] 提交公证并装订票据..."
+        ditto -c -k --keepParent "$APP" "$ROOT/.build/Velo-notarize.zip"
+        xcrun notarytool submit "$ROOT/.build/Velo-notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+        xcrun stapler staple "$APP"
+    fi
+fi
 
 echo "打包完成：$APP"

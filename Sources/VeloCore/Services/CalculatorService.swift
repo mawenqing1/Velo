@@ -9,9 +9,39 @@ public struct CalcResult {
 
 /// 安全数学求值器、单位换算、进制与时间戳转换
 public enum CalculatorService {
+    private static let formatterLock = NSLock()
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.locale = Locale(identifier: "zh_CN")
+        return f
+    }()
+    private static let isoFormatter = ISO8601DateFormatter()
+    private static let numberFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 8
+        f.minimumFractionDigits = 0
+        f.usesGroupingSeparator = true
+        return f
+    }()
+    private static let dateLikeRegex = try! NSRegularExpression(pattern: #"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$"#)
+    private static let piWordRegex = try! NSRegularExpression(pattern: #"\bpi\b"#, options: .caseInsensitive)
+    private static let unitRegex = try! NSRegularExpression(
+        pattern: #"^\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([a-zA-Z°]+)\s+(?:to|in|->|=)\s*([a-zA-Z°]+)\s*$"#,
+        options: .caseInsensitive
+    )
+
     public static func evaluate(_ raw: String) -> CalcResult? {
         let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else { return nil }
+
+        // 排除日期字面量（如 2026-12-25），避免误算为减法
+        let nsRange = NSRange(input.startIndex..., in: input)
+        if dateLikeRegex.firstMatch(in: input, range: nsRange) != nil {
+            return nil
+        }
 
         if let conv = evaluateTimestamp(input) { return conv }
         if let conv = evaluateBaseConversion(input) { return conv }
@@ -25,31 +55,34 @@ public enum CalculatorService {
 
     private static func evaluateTimestamp(_ input: String) -> CalcResult? {
         let lower = input.lowercased()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        formatter.locale = Locale(identifier: "zh_CN")
-
         if lower == "ts" || lower == "timestamp" || lower == "now" {
             let now = Date()
             let sec = Int64(now.timeIntervalSince1970)
             let ms = Int64(now.timeIntervalSince1970 * 1000)
+            formatterLock.lock()
+            let text = dateTimeFormatter.string(from: now)
+            formatterLock.unlock()
             return CalcResult(
                 expression: input,
                 formatted: "\(sec)",
                 details: [
                     ("秒级时间戳", "\(sec)"),
                     ("毫秒时间戳", "\(ms)"),
-                    ("本地时间", formatter.string(from: now))
+                    ("本地时间", text)
                 ]
             )
         }
 
-        // 10 位秒或 13 位毫秒纯数字
+        // 10 位秒或 13 位毫秒纯数字且落在合理年代范围（2001~2100）
         if input.allSatisfy({ $0.isNumber }) && (input.count == 10 || input.count == 13),
-           let num = Double(input) {
-            let date = Date(timeIntervalSince1970: input.count == 13 ? num / 1000.0 : num)
-            let utc = ISO8601DateFormatter().string(from: date)
-            let text = formatter.string(from: date)
+           let num = Int64(input) {
+            let seconds = input.count == 13 ? Double(num) / 1000.0 : Double(num)
+            guard seconds >= 978_307_200 && seconds <= 4_102_444_800 else { return nil }
+            let date = Date(timeIntervalSince1970: seconds)
+            formatterLock.lock()
+            let utc = isoFormatter.string(from: date)
+            let text = dateTimeFormatter.string(from: date)
+            formatterLock.unlock()
             return CalcResult(
                 expression: input,
                 formatted: text,
@@ -123,20 +156,18 @@ public enum CalculatorService {
     // MARK: - 常用单位换算
 
     private static func evaluateUnitConversion(_ input: String) -> CalcResult? {
-        let pattern = #"^\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z°]+)\s+(?:to|in|->|=)\s*([a-zA-Z°]+)\s*$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-              let match = regex.firstMatch(in: input, range: NSRange(input.startIndex..., in: input)),
+        let nsRange = NSRange(input.startIndex..., in: input)
+        guard let match = unitRegex.firstMatch(in: input, range: nsRange),
               let valRange = Range(match.range(at: 1), in: input),
               let fromRange = Range(match.range(at: 2), in: input),
               let toRange = Range(match.range(at: 3), in: input),
-              let value = Double(input[valRange]) else {
+              let value = Double(input[valRange]), value.isFinite else {
             return nil
         }
 
         let from = input[fromRange].lowercased()
         let to = input[toRange].lowercased()
 
-        // 温度
         if let temp = convertTemperature(value, from: from, to: to) {
             let text = formatNumber(temp) + " " + to.uppercased()
             return CalcResult(expression: input, formatted: text, details: [("换算结果", text), ("类别", "温度")])
@@ -198,20 +229,22 @@ public enum CalculatorService {
     // MARK: - 递归下降数学表达式求值
 
     private static func evaluateMathExpression(_ input: String) -> CalcResult? {
-        let normalized = input
+        var normalized = input
             .replacingOccurrences(of: "×", with: "*")
             .replacingOccurrences(of: "÷", with: "/")
-            .replacingOccurrences(of: "，", with: ",")
             .replacingOccurrences(of: "（", with: "(")
             .replacingOccurrences(of: "）", with: ")")
-            .replacingOccurrences(of: "pi", with: "(\(Double.pi))")
             .replacingOccurrences(of: "π", with: "(\(Double.pi))")
+
+        // 仅按词边界替换 pi / PI，避免污染 api+1 等标识符
+        let range = NSRange(normalized.startIndex..., in: normalized)
+        normalized = piWordRegex.stringByReplacingMatches(in: normalized, range: range, withTemplate: "(\(Double.pi))")
 
         let allowedOperators = CharacterSet(charactersIn: "+-*/^%()")
         let hasOperatorOrFunc = normalized.rangeOfCharacter(from: allowedOperators) != nil
             || ["sqrt", "sin", "cos", "tan", "log", "ln", "abs", "round", "floor", "ceil"].contains(where: { normalized.lowercased().hasPrefix($0) })
+            || normalized.range(of: #"\d[eE][+-]?\d"#, options: .regularExpression) != nil
         guard hasOperatorOrFunc else { return nil }
-        // 排除绝对路径与纯英文单词
         if normalized.hasPrefix("/") || normalized.hasPrefix("~") { return nil }
         guard normalized.rangeOfCharacter(from: .decimalDigits) != nil else { return nil }
 
@@ -237,15 +270,12 @@ public enum CalculatorService {
 
     public static func formatNumber(_ value: Double) -> String {
         if value == 0 { return "0" }
-        if abs(value) >= 1e12 || (abs(value) < 1e-6 && abs(value) > 0) {
+        if abs(value) >= 1e15 || (abs(value) < 1e-6 && abs(value) > 0) {
             return String(format: "%.6g", value)
         }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 8
-        formatter.minimumFractionDigits = 0
-        formatter.usesGroupingSeparator = true
-        return formatter.string(from: NSNumber(value: value)) ?? String(format: "%g", value)
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return numberFormatter.string(from: NSNumber(value: value)) ?? String(format: "%g", value)
     }
 }
 
@@ -283,14 +313,14 @@ private struct MathParser {
     }
 
     private mutating func parseTerm() -> Double? {
-        guard var left = parsePower() else { return nil }
+        guard var left = parseUnary() else { return nil }
         while true {
             skipSpaces()
             guard index < chars.count else { break }
             let op = chars[index]
             if op == "*" || op == "/" || op == "%" {
                 index += 1
-                guard let right = parsePower() else { return nil }
+                guard let right = parseUnary() else { return nil }
                 if op == "*" {
                     left *= right
                 } else if op == "/" {
@@ -307,17 +337,7 @@ private struct MathParser {
         return left
     }
 
-    private mutating func parsePower() -> Double? {
-        guard let base = parseUnary() else { return nil }
-        skipSpaces()
-        if index < chars.count && chars[index] == "^" {
-            index += 1
-            guard let exp = parsePower() else { return nil }
-            return pow(base, exp)
-        }
-        return base
-    }
-
+    // 一元正负号优先级低于幂运算，使 -2^2 == -(2^2) == -4
     private mutating func parseUnary() -> Double? {
         skipSpaces()
         guard index < chars.count else { return nil }
@@ -330,7 +350,19 @@ private struct MathParser {
             guard let v = parseUnary() else { return nil }
             return -v
         }
-        return parsePrimary()
+        return parsePower()
+    }
+
+    private mutating func parsePower() -> Double? {
+        guard let base = parsePrimary() else { return nil }
+        skipSpaces()
+        if index < chars.count && chars[index] == "^" {
+            index += 1
+            guard let exp = parseUnary() else { return nil }
+            let value = pow(base, exp)
+            return value.isFinite ? value : nil
+        }
+        return base
     }
 
     private mutating func parsePrimary() -> Double? {
@@ -380,26 +412,38 @@ private struct MathParser {
 
         let start = index
         var hasDot = false
+        var hasExp = false
         while index < chars.count {
             let ch = chars[index]
             if ch.isNumber {
                 index += 1
-            } else if ch == "." && !hasDot {
+            } else if ch == "." && !hasDot && !hasExp {
                 hasDot = true
                 index += 1
-            } else if ch == "," {
-                index += 1
+            } else if (ch == "e" || ch == "E") && !hasExp && index > start {
+                let next = index + 1
+                guard next < chars.count else { break }
+                if chars[next].isNumber {
+                    hasExp = true
+                    index += 1
+                } else if (chars[next] == "+" || chars[next] == "-"),
+                          next + 1 < chars.count, chars[next + 1].isNumber {
+                    hasExp = true
+                    index += 2
+                } else {
+                    break
+                }
             } else {
                 break
             }
         }
         guard index > start else { return nil }
-        let raw = String(chars[start..<index]).replacingOccurrences(of: ",", with: "")
+        let raw = String(chars[start..<index])
         guard let value = Double(raw) else { return nil }
         return applyTrailingPercent(value)
     }
 
-    // 仅在后面不是数字/左括号时把 % 视为百分号
+    // 仅在后面不是操作数且不是幂运算时把 % 视为百分号
     private mutating func applyTrailingPercent(_ value: Double) -> Double {
         let saved = index
         skipSpaces()

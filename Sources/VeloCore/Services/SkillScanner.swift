@@ -54,6 +54,8 @@ public final class SkillScanner {
                 let skillFile = (skillDir as NSString).appendingPathComponent("SKILL.md")
                 guard fm.fileExists(atPath: skillFile),
                       !seenPaths.contains(skillFile),
+                      let attrs = try? fm.attributesOfItem(atPath: skillFile),
+                      let size = attrs[.size] as? Int64, size <= 1_048_576,
                       let content = try? String(contentsOfFile: skillFile, encoding: .utf8) else {
                     continue
                 }
@@ -92,48 +94,64 @@ public final class SkillScanner {
         }
     }
 
-    /// 解析 Markdown YAML frontmatter（支持 >- 与 | 折叠块）
+    /// 解析 Markdown YAML frontmatter（按行严格匹配 ---，支持 >- 折叠与 | 保留换行）
     public static func parseFrontmatter(_ content: String) -> (fields: [String: String], body: String) {
         let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
-        guard normalized.hasPrefix("---\n") else {
+        let allLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard allLines.first == "---" else {
             return ([:], normalized)
         }
-        let rest = normalized.dropFirst(4)
-        guard let endRange = rest.range(of: "\n---\n") ?? rest.range(of: "\n---") else {
+        guard let endIdx = allLines.dropFirst().firstIndex(where: { $0 == "---" }) else {
             return ([:], normalized)
         }
 
-        let header = String(rest[..<endRange.lowerBound])
-        let body = String(rest[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerLines = allLines[1..<endIdx]
+        let body = allLines[(endIdx + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
 
         var fields: [String: String] = [:]
         var currentKey: String?
         var currentLines: [String] = []
+        var preserveNewlines = false
 
         func flush() {
             guard let key = currentKey else { return }
-            fields[key] = currentLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sep = preserveNewlines ? "\n" : " "
+            fields[key] = currentLines.joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
             currentKey = nil
             currentLines = []
+            preserveNewlines = false
         }
 
-        for line in header.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        for line in headerLines {
             if let first = line.first, (first == " " || first == "\t"), currentKey != nil {
                 currentLines.append(line.trimmingCharacters(in: .whitespaces))
+                continue
+            }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty, currentKey != nil {
+                if preserveNewlines { currentLines.append("") }
                 continue
             }
             guard let colon = line.firstIndex(of: ":") else { continue }
             flush()
             let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             var val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if val == ">-" || val == ">" || val == "|" || val == "|-" {
+            if val == ">-" || val == ">" {
                 currentKey = key
+                preserveNewlines = false
+                currentLines = []
+            } else if val == "|" || val == "|-" {
+                currentKey = key
+                preserveNewlines = true
                 currentLines = []
             } else {
-                if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
-                    if val.count >= 2 {
-                        val = String(val.dropFirst().dropLast())
-                    }
+                if val.hasPrefix("\"") && val.hasSuffix("\"") && val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                        .replacingOccurrences(of: "\\\"", with: "\"")
+                        .replacingOccurrences(of: "\\n", with: "\n")
+                        .replacingOccurrences(of: "\\\\", with: "\\")
+                } else if val.hasPrefix("'") && val.hasSuffix("'") && val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                        .replacingOccurrences(of: "''", with: "'")
                 }
                 fields[key] = val
             }
@@ -169,7 +187,7 @@ public final class SkillScanner {
             case "py": runtime = "python3"
             case "sh", "zsh": runtime = "/bin/zsh"
             case "js", "mjs": runtime = "node"
-            case "ts": runtime = "npx tsx"
+            case "ts": runtime = "npx --no-install tsx"
             default:
                 if fm.isExecutableFile(atPath: fullPath) {
                     runtime = ""
@@ -191,7 +209,9 @@ public final class SkillScanner {
     }
 
     private static func inspectScript(at path: String, ext: String) -> (subcommands: [String], hint: String) {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return ([], "") }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? Int64, size <= 512_000,
+              let content = try? String(contentsOfFile: path, encoding: .utf8) else { return ([], "") }
         var subcommands: [String] = []
         var hint = ""
 

@@ -4,6 +4,8 @@ import AppKit
 /// Velo 主悬浮窗界面
 public struct LauncherView: View {
     @ObservedObject public var state: LauncherState
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFocused: Bool
     @State private var scrollWindowTop = 0
     private let visibleRows = 8
@@ -22,9 +24,13 @@ public struct LauncherView: View {
 
     public var body: some View {
         ZStack {
-            // 原生毛玻璃与主题着色层
-            VisualEffectBackground(material: palette.material)
-            palette.backgroundTint
+            // 原生毛玻璃与主题着色层；降低透明度开启时改用不透明底色
+            if reduceTransparency {
+                palette.opaqueBackground
+            } else {
+                VisualEffectBackground(material: palette.material)
+                palette.backgroundTint
+            }
 
             VStack(spacing: 0) {
                 searchHeader
@@ -112,7 +118,7 @@ public struct LauncherView: View {
         case .projects:
             return "搜索项目名称，⏎ 用默认编辑器打开..."
         case .files:
-            return "输入路径浏览目录，或输入关键词搜索文件..."
+            return "输入 ~/、/Applications 等路径浏览目录，或输入关键词搜索文件..."
         case .process:
             return "搜索进程名或路径..."
         case .shell:
@@ -148,9 +154,7 @@ public struct LauncherView: View {
                 .font(.system(size: 19, weight: .regular))
                 .foregroundColor(palette.textPrimary)
                 .focused($isSearchFocused)
-                .onSubmit {
-                    state.activateSelected(secondary: false)
-                }
+                .accessibilityLabel("搜索")
 
             if state.isLoading || state.isScriptFilterLoading {
                 ProgressView()
@@ -167,6 +171,7 @@ public struct LauncherView: View {
                         .foregroundColor(palette.textTertiary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
             }
 
             // 快速切换 Skills 模式徽标（保留当前输入关键词）
@@ -183,11 +188,12 @@ public struct LauncherView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                    Capsule().fill(state.activeMode == .skills ? Color(red: 0.62, green: 0.42, blue: 0.96) : palette.surfaceElevated)
+                    Capsule().fill(state.activeMode == .skills ? Color(red: 0.46, green: 0.28, blue: 0.82) : palette.surfaceElevated)
                 )
             }
             .buttonStyle(.plain)
             .help("浏览与直接调用本机 AI Skills (输入 / 或 sk)")
+            .accessibilityLabel("切换 Skills 模式，共 \(state.allSkills.count) 个")
         }
         .padding(.horizontal, 18)
         .padding(.top, 14)
@@ -262,7 +268,7 @@ public struct LauncherView: View {
         case .projects:
             return "输入 code 关键词搜索项目目录"
         case .files:
-            return "输入 ~/ 或 / 浏览目录，find 关键词调用 Spotlight"
+            return "输入 ~/ 或 /Applications 浏览目录，find 关键词调用 Spotlight"
         case .process:
             return "输入 kill 关键词过滤进程"
         case .shell:
@@ -281,7 +287,7 @@ public struct LauncherView: View {
     private var resultList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 2) {
+                LazyVStack(spacing: 2) {
                     if state.results.isEmpty {
                         VStack(spacing: 8) {
                             if state.isLoading {
@@ -338,16 +344,22 @@ public struct LauncherView: View {
                 let count = state.results.count
                 if index < scrollWindowTop {
                     scrollWindowTop = index
-                    withAnimation(.easeOut(duration: 0.08)) {
-                        proxy.scrollTo(state.results[index].id, anchor: .top)
-                    }
+                    scrollRow(proxy: proxy, id: state.results[index].id)
                 } else if index >= scrollWindowTop + visibleRows {
                     let newTop = max(0, min(index - visibleRows + 1, max(0, count - visibleRows)))
                     scrollWindowTop = newTop
-                    withAnimation(.easeOut(duration: 0.08)) {
-                        proxy.scrollTo(state.results[newTop].id, anchor: .top)
-                    }
+                    scrollRow(proxy: proxy, id: state.results[newTop].id)
                 }
+            }
+        }
+    }
+
+    private func scrollRow(proxy: ScrollViewProxy, id: String) {
+        if reduceMotion {
+            proxy.scrollTo(id, anchor: .top)
+        } else {
+            withAnimation(.easeOut(duration: 0.08)) {
+                proxy.scrollTo(id, anchor: .top)
             }
         }
     }
@@ -498,6 +510,7 @@ public struct LauncherView: View {
             }
             .buttonStyle(.plain)
             .help("打开设置 (⌘,)")
+            .accessibilityLabel("打开设置")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -590,6 +603,8 @@ public struct LauncherView: View {
                 Text(item.subtitle)
                     .font(.system(size: 12))
                     .foregroundColor(palette.textSecondary)
+                    .frame(maxWidth: 360)
+                    .multilineTextAlignment(.center)
                 HStack(spacing: 12) {
                     Button("取消 (Esc)") {
                         state.cancelPendingConfirm()
@@ -607,8 +622,11 @@ public struct LauncherView: View {
                 VisualEffectBackground(material: .hudWindow, blendingMode: .withinWindow)
                     .overlay(palette.backgroundTint)
             )
+            .frame(maxWidth: 420)
             .cornerRadius(14)
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border, lineWidth: 1))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("确认执行 \(item.title)")
         }
     }
 }

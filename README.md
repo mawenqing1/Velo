@@ -7,7 +7,7 @@ Velo 是一个面向 macOS 的原生效率启动器，使用 Swift、SwiftUI 与
 ### 应用启动与全局检索
 
 - **应用启动与中文拼音检索**：输入 `wx` 直接定位微信、输入 `bwl` 定位备忘录；自动记忆使用频率并动态调整排序。
-- **文件与目录浏览**：输入 `~/` 或 `/` 浏览目录，`find ` / `open ` 调用 Spotlight `mdfind` 快速搜索文件；`Tab` 进入目录或补全 Skill。
+- **文件与目录浏览**：输入 `~/` 或 `/Applications`、`/Users` 等路径浏览目录，`find ` / `open ` 调用 Spotlight `mdfind` 快速搜索文件；`Tab` 进入目录或补全 Skill。输入单个 `/` 进入 Skills 模式。
 - **实时计算与开发转换**：支持四则运算、括号、幂、三角函数、百分比，以及 `1024 mb to gb`、`100c to f`、`0xFF`、`#ff8800`、`ts`、Unix 时间戳互转。
 - **网页与 URL**：支持 `g`、`bd`、`gh`、`so`、`zh`、`b`、`yt` 等搜索前缀与自定义搜索引擎，也可直接输入网址打开。
 - **模式切换与动态提示**：提供全部 / Skills / 剪贴板 / 片段 / 项目 / 文件 / 进程 / 终端模式；输入 `!` 可绕过关键字前缀强制走综合检索，避免前缀冲突。
@@ -62,7 +62,7 @@ Velo 是一个面向 macOS 的原生效率启动器，使用 Swift、SwiftUI 与
 | `⌘1` ~ `⌘9` | 直达前 9 条结果 |
 | `⌘⌫` | 删除选中的剪贴板条目 |
 | `⌘P` | 置顶 / 取消置顶选中的剪贴板条目 |
-| `⌘C` | 复制选中的工作流结果 |
+| `⌘C` | 复制选中项内容（工作流结果 / 计算结果 / 剪贴板 / 路径 / 词典释义） |
 | `⌥⏎` | 播放选中的读音 |
 | `⌘,` | 打开设置 |
 | `Esc` | 分级返回（目录浏览时逐级返回上级）/ 隐藏面板 |
@@ -70,7 +70,7 @@ Velo 是一个面向 macOS 的原生效率启动器，使用 Swift、SwiftUI 与
 ## 系统要求
 
 - macOS 14 或更高版本
-- Swift 6 / Xcode 16 或更新工具链
+- Swift 6 工具链（当前以 Swift 5 语言模式编译）/ Xcode 16 或更新版本
 - 自动粘贴功能需要「辅助功能」权限；系统命令与截图可能需要「自动化」或「屏幕录制」权限
 
 ## 构建与运行
@@ -81,17 +81,24 @@ chmod +x scripts/build_app.sh scripts/install.sh
 open ./Velo.app
 ```
 
-安装到 `/Applications`：
+安装到 `/Applications`（会先退出正在运行的 Velo，再用 `ditto` 覆盖）：
 
 ```bash
 ./scripts/install.sh
 ```
 
+可选环境变量：
+
+- `VELO_UNIVERSAL=1`：构建 arm64 + x86_64 通用二进制。
+- `CODESIGN_IDENTITY="Developer ID Application: ..."`：使用正式证书签名；未指定时使用 Ad-hoc 签名。
+- `NOTARY_PROFILE=<notarytool profile>`：配合正式证书提交公证并装订票据。
+
 首次使用自动粘贴时，请在「系统设置 → 隐私与安全性 → 辅助功能」中为 Velo 授权。若之前安装过旧版且状态未刷新，可移除旧条目后重新添加 `/Applications/Velo.app`。
 
 ## 数据与隐私
 
-- 设置、剪贴板历史、片段、使用频率与工作流配置保存在 `~/Library/Application Support/Velo/`。
+- 设置、剪贴板历史、片段、使用频率、Skill 运行记录与工作流配置保存在 `~/Library/Application Support/Velo/`（包含 `clipboard.json`、`clipboard_images/`、`skill_history.json`、`workflows/` 等）。
+- 剪贴板历史、Skill 运行记录等敏感文件以 `0600` 权限保存并标记不参与备份，目录权限为 `0700`。
 - 剪贴板历史仅保存在本地；系统密码管理器标记为 Concealed / Transient 的内容会被忽略。
 - 翻译、词典与发音功能会按需请求有道公开接口；其余检索、计算与命令执行均在本地完成。
 - 导入的工作流按其脚本逻辑运行，请仅导入可信来源的工作流包。
@@ -109,6 +116,10 @@ Sources/
 Tests/VeloTests/           # 单元测试
 scripts/                   # 构建、打包与安装脚本
 ```
+
+## 许可证
+
+[MIT](LICENSE)
 
 ## 参与贡献
 

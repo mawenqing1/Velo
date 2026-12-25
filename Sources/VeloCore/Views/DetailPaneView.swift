@@ -95,6 +95,7 @@ public struct DetailPaneView: View {
                     }
                     .buttonStyle(.plain)
                     .help(isPinned ? "取消置顶" : "置顶此 Skill")
+                    .accessibilityLabel(isPinned ? "取消置顶此 Skill" : "置顶此 Skill")
                 }
 
                 if !skill.description.isEmpty {
@@ -270,6 +271,7 @@ public struct DetailPaneView: View {
                         .foregroundColor(palette.textSecondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("返回详情")
 
                 Text(state.runner.activeTitle.isEmpty ? "执行输出" : state.runner.activeTitle)
                     .font(.system(size: 13, weight: .semibold))
@@ -316,6 +318,7 @@ public struct DetailPaneView: View {
                 .disabled(state.runner.output.isEmpty)
                 .opacity(state.runner.output.isEmpty ? 0.4 : 1)
                 .help("复制输出")
+                .accessibilityLabel("复制输出")
             }
 
             if !state.runner.lastCommand.isEmpty {
@@ -943,7 +946,7 @@ public struct DetailPaneView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(primary ? palette.accent : palette.surfaceElevated)
-            .foregroundColor(primary ? Color.white : palette.textPrimary)
+            .foregroundColor(primary ? palette.accentText : palette.textPrimary)
             .cornerRadius(7)
         }
         .buttonStyle(.plain)

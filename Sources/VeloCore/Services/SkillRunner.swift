@@ -10,6 +10,7 @@ public final class SkillRunner: ObservableObject {
     @Published public private(set) var activeTitle = ""
 
     private var currentProcess: Process?
+    private var cancelWorkItems: [DispatchWorkItem] = []
     private var startTime: Date?
     private let outputLock = NSLock()
     private let runLock = NSLock()
@@ -34,15 +35,17 @@ public final class SkillRunner: ObservableObject {
     public func cancel() {
         let proc = currentProcess
         currentProcess = nil
+        let items = cancelWorkItems
+        cancelWorkItems.removeAll()
+        items.forEach { $0.cancel() }
         setActiveRunID(nil)
         if let proc, proc.isRunning {
             let pid = proc.processIdentifier
             DispatchQueue.global(qos: .utility).async {
-                Self.terminateProcessTree(pid: pid)
+                Self.terminateProcessTree(pid: pid, signal: SIGTERM)
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) {
-                    if kill(pid, 0) == 0 {
-                        kill(pid, SIGKILL)
-                    }
+                    guard proc.isRunning else { return }
+                    Self.terminateProcessTree(pid: pid, signal: SIGKILL)
                 }
             }
         }
@@ -143,6 +146,7 @@ public final class SkillRunner: ObservableObject {
         positionalArgs: [String] = [],
         environment: [String: String] = [:],
         workingDirectory: String? = nil,
+        timeout: TimeInterval = 120,
         recordSkillName: String? = nil,
         onComplete: ((SkillRunRecord) -> Void)? = nil,
         onFinish: ((_ exitCode: Int32, _ finalOutput: String) -> Void)? = nil
@@ -168,6 +172,7 @@ public final class SkillRunner: ObservableObject {
         } else {
             proc.arguments = [flag, command, "velo"] + positionalArgs
         }
+        proc.standardInput = FileHandle.nullDevice
         if let workingDirectory, FileManager.default.fileExists(atPath: workingDirectory) {
             proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
         } else {
@@ -192,7 +197,7 @@ public final class SkillRunner: ObservableObject {
             .joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
         env["TERM"] = "dumb"
-        for (key, value) in environment {
+        for (key, value) in Self.sanitizeWorkflowEnvironment(environment) {
             env[key] = value
         }
         proc.environment = env
@@ -202,46 +207,88 @@ public final class SkillRunner: ObservableObject {
         proc.standardError = pipe
         currentProcess = proc
 
+        let eofGroup = DispatchGroup()
+        eofGroup.enter()
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
-            self?.appendData(data, runID: runID)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                eofGroup.leave()
+            } else {
+                self?.appendData(data, runID: runID)
+            }
+        }
+
+        let stateLock = NSLock()
+        var hasExited = false
+        let killItem = DispatchWorkItem { [weak self] in
+            stateLock.lock()
+            let alive = !hasExited && proc.isRunning
+            stateLock.unlock()
+            guard alive else { return }
+            Self.terminateProcessTree(pid: proc.processIdentifier, signal: SIGKILL)
+            self?.appendData(Data("\n[已超时并强制终止]\n".utf8), runID: runID)
+        }
+        let timeoutItem = DispatchWorkItem {
+            stateLock.lock()
+            let alive = !hasExited && proc.isRunning
+            stateLock.unlock()
+            guard alive else { return }
+            Self.terminateProcessTree(pid: proc.processIdentifier, signal: SIGTERM)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0, execute: killItem)
+        }
+        if timeout > 0 {
+            cancelWorkItems.append(contentsOf: [timeoutItem, killItem])
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
         }
 
         proc.terminationHandler = { [weak self] finished in
+            stateLock.lock()
+            hasExited = true
+            stateLock.unlock()
+            timeoutItem.cancel()
+            killItem.cancel()
             guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            DispatchQueue.global(qos: .utility).async {
+                _ = eofGroup.wait(timeout: .now() + 0.5)
                 pipe.fileHandleForReading.readabilityHandler = nil
-                guard self.isCurrentRun(runID) else { return }
                 let finalOut = self.flushBufferedOutput(runID: runID)
-                let elapsed = Int((Date().timeIntervalSince(self.startTime ?? Date())) * 1000)
-                self.setActiveRunID(nil)
-                self.isRunning = false
-                self.lastExitCode = finished.terminationStatus
-                self.durationMs = elapsed
-                self.currentProcess = nil
-                self.output = finalOut
+                DispatchQueue.main.async {
+                    guard self.isCurrentRun(runID) else { return }
+                    let elapsed = Int((Date().timeIntervalSince(self.startTime ?? Date())) * 1000)
+                    self.setActiveRunID(nil)
+                    self.cancelWorkItems.removeAll()
+                    self.isRunning = false
+                    self.lastExitCode = finished.terminationStatus
+                    self.durationMs = elapsed
+                    self.currentProcess = nil
+                    self.output = finalOut
 
-                if let skillName = recordSkillName {
-                    let record = SkillRunRecord(
-                        skillName: skillName,
-                        command: command,
-                        outputPreview: String(finalOut.prefix(500)),
-                        exitCode: finished.terminationStatus,
-                        durationMs: elapsed
-                    )
-                    onComplete?(record)
+                    if let skillName = recordSkillName {
+                        let summaryCmd = command.count > 240 ? String(command.prefix(240)) + "..." : command
+                        let record = SkillRunRecord(
+                            skillName: skillName,
+                            command: summaryCmd,
+                            outputPreview: String(finalOut.prefix(500)),
+                            exitCode: finished.terminationStatus,
+                            durationMs: elapsed
+                        )
+                        onComplete?(record)
+                    }
+                    onFinish?(finished.terminationStatus, finalOut)
                 }
-                onFinish?(finished.terminationStatus, finalOut)
             }
         }
 
         do {
             try proc.run()
         } catch {
+            timeoutItem.cancel()
+            killItem.cancel()
             pipe.fileHandleForReading.readabilityHandler = nil
             guard isCurrentRun(runID) else { return }
             setActiveRunID(nil)
+            cancelWorkItems.removeAll()
             isRunning = false
             lastExitCode = -1
             output = "启动失败：\(error.localizedDescription)"
@@ -395,8 +442,9 @@ public final class SkillRunner: ObservableObject {
         pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         pgrep.arguments = ["-P", "\(pid)"]
         let pipe = Pipe()
+        pgrep.standardInput = FileHandle.nullDevice
         pgrep.standardOutput = pipe
-        pgrep.standardError = Pipe()
+        pgrep.standardError = FileHandle.nullDevice
         if (try? pgrep.run()) != nil {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             pgrep.waitUntilExit()
@@ -430,16 +478,26 @@ public final class SkillRunner: ObservableObject {
                     }
                     continue
                 } else if i + 1 < scalars.count, scalars[i + 1] == "]" {
-                    i += 2
-                    while i < scalars.count {
-                        if scalars[i].value == 0x07 {
-                            i += 1
+                    let start = i + 2
+                    var j = start
+                    var closed = false
+                    while j < scalars.count && (j - start) < 256 {
+                        if scalars[j].value == 0x07 {
+                            j += 1
+                            closed = true
                             break
                         }
-                        if scalars[i].value == 0x1B, i + 1 < scalars.count, scalars[i + 1] == "\\" {
-                            i += 2
+                        if scalars[j].value == 0x1B, j + 1 < scalars.count, scalars[j + 1].value == 0x5C {
+                            j += 2
+                            closed = true
                             break
                         }
+                        j += 1
+                    }
+                    if closed {
+                        i = j
+                    } else {
+                        result.append(scalar)
                         i += 1
                     }
                     continue
@@ -454,55 +512,69 @@ public final class SkillRunner: ObservableObject {
         return String(result)
     }
 
-    /// 单遍渲染 CLI 模板占位符并转义参数，避免二次替换与命令注入
-    public static func renderCommandTemplate(_ template: String, values: [String: String]) -> String {
-        var result = ""
-        var index = template.startIndex
-        while index < template.endIndex {
-            let ch = template[index]
-            if ch == "{" {
-                let afterOpen = template.index(after: index)
-                if let close = template[afterOpen...].firstIndex(of: "}") {
-                    let key = String(template[afterOpen..<close])
-                    if let value = values[key] {
-                        if key == "args" && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            // 空参数直接省略
-                        } else {
-                            result += shellEscape(value)
-                        }
-                        index = template.index(after: close)
-                        continue
-                    }
-                }
+    /// 过滤工作流 info.plist 中可劫持 shell/动态链接器的敏感环境变量
+    public static func sanitizeWorkflowEnvironment(_ input: [String: String]) -> [String: String] {
+        let blockedExact: Set<String> = [
+            "PATH", "HOME", "SHELL", "ZDOTDIR", "BASH_ENV", "ENV",
+            "PROMPT_COMMAND", "IFS", "CDPATH", "GLOBIGNORE",
+            "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+            "RUBYOPT", "PERL5OPT", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "TERM"
+        ]
+        var result: [String: String] = [:]
+        for (key, value) in input {
+            let upper = key.uppercased()
+            if upper.hasPrefix("DYLD_") || upper.hasPrefix("LD_") || blockedExact.contains(upper) {
+                continue
             }
-            result.append(ch)
-            index = template.index(after: index)
+            result[key] = value
         }
         return result
     }
 
+    /// 单遍按引号上下文安全渲染 CLI 模板占位符，避免双引号/单引号注入
+    public static func renderCommandTemplate(_ template: String, values: [String: String]) -> String {
+        substituteTemplate(template, values: values, omitEmptyKeys: ["args"])
+    }
+
     private enum QuoteMode { case none, single, double }
 
-    /// 工作流命令里的 {query}/{arg} 按上下文安全替换
+    /// 工作流命令里的 {query}/{arg} 按上下文安全替换（忽略 shell 注释中的引号）
     public static func substituteWorkflowCommand(_ template: String, query: String, arg: String? = nil) -> String {
-        let values = ["query": query, "arg": arg ?? query]
+        substituteTemplate(template, values: ["query": query, "arg": arg ?? query], omitEmptyKeys: [])
+    }
+
+    private static func substituteTemplate(_ template: String, values: [String: String], omitEmptyKeys: Set<String>) -> String {
         var result = ""
         var mode: QuoteMode = .none
         var index = template.startIndex
         while index < template.endIndex {
             let ch = template[index]
+            if ch == "#" && mode == .none {
+                let isCommentStart = index == template.startIndex || template[template.index(before: index)].isWhitespace
+                if isCommentStart {
+                    while index < template.endIndex && template[index] != "\n" {
+                        result.append(template[index])
+                        index = template.index(after: index)
+                    }
+                    continue
+                }
+            }
             if ch == "{" {
                 let afterOpen = template.index(after: index)
                 if let close = template[afterOpen...].firstIndex(of: "}") {
                     let key = String(template[afterOpen..<close])
                     if let value = values[key] {
-                        switch mode {
-                        case .none:
-                            result += shellEscape(value)
-                        case .single:
-                            result += value.replacingOccurrences(of: "'", with: "'\\''")
-                        case .double:
-                            result += escapeForDoubleQuotes(value)
+                        if omitEmptyKeys.contains(key) && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            // 空参数直接省略
+                        } else {
+                            switch mode {
+                            case .none:
+                                result += shellEscape(value)
+                            case .single:
+                                result += value.replacingOccurrences(of: "'", with: "'\\''")
+                            case .double:
+                                result += escapeForDoubleQuotes(value)
+                            }
                         }
                         index = template.index(after: close)
                         continue

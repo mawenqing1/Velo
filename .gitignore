@@ -3,3 +3,12 @@
 .swiftpm/
 Velo.app/
 *.xcuserstate
+
+DerivedData/
+*.xcarchive
+*.dmg
+*.p12
+*.cer
+*.mobileprovision
+*.profraw
+*.profdata
